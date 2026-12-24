@@ -32,8 +32,13 @@ import type { GitHubConnection, SiteConfig, Song } from '../src/shared/types'
 import {
   buildPlaylistSong,
   normalizeForMatch,
-  pickPlaylistRound,
+  parseSyncedLyrics,
+  parseVideoTitle,
+  parseWordSync,
+  parseYouTubeDuration,
+  pickTimedRound,
   primaryArtist,
+  tokenizeWords,
 } from '../src/shared/playlist'
 
 const connection: GitHubConnection = {
@@ -557,15 +562,33 @@ describe('GitHub Contents API', () => {
 })
 
 describe('playlist', () => {
+  const plainLyrics = [
+    'Cammino piano lungo la strada',
+    'Guardo le luci della citta',
+    '',
+    'E camminiamo insieme verso il mare',
+    'E il vento soffia forte sulla pelle',
+    '',
+    'Cammino piano lungo la strada',
+    'Guardo le luci della citta',
+    '',
+    'E camminiamo insieme verso il mare',
+    'E il vento soffia forte sulla pelle',
+    '',
+    'E camminiamo insieme verso il mare',
+    'E il vento soffia forte sulla pelle',
+  ].join('\n')
   const syncedLyrics = [
     '[00:05.00] Cammino piano lungo la strada',
-    '[00:08.00] Guardo le luci della citta',
+    '[00:07.50] Guardo le luci della citta',
     '[00:25.00] E camminiamo insieme verso il mare',
     '[00:28.00] E il vento soffia forte sulla pelle',
     '[00:45.00] Cammino piano lungo la strada',
-    '[00:48.00] Passo davanti a ogni vetrina',
+    '[00:47.50] Guardo le luci della citta',
     '[01:05.00] E camminiamo insieme verso il mare',
     '[01:08.00] E il vento soffia forte sulla pelle',
+    '[01:25.00] E camminiamo insieme verso il mare',
+    '[01:28.00] E il vento soffia forte sulla pelle',
   ].join('\n')
 
   test('normalizza titoli e artisti per il confronto', () => {
@@ -574,48 +597,100 @@ describe('playlist', () => {
     expect(primaryArtist('Dua Lipa feat. DaBaby')).toBe('Dua Lipa')
   })
 
-  test('sceglie il ritornello e nasconde una parola dopo almeno 3 parole', () => {
-    const round = pickPlaylistRound({ syncedLyrics }, { answerMinChars: 3, answerMaxChars: 10 })
+  test('ricava artista e titolo dal titolo del video YouTube', () => {
+    expect(parseVideoTitle('Radiohead - Creep (Official Video)', 'RadioheadVEVO')).toEqual({
+      artist: 'Radiohead',
+      title: 'Creep',
+    })
+    expect(parseVideoTitle('Estate (Lyrics)', 'Artista - Topic')).toEqual({
+      artist: 'Artista',
+      title: 'Estate',
+    })
+    expect(parseVideoTitle('Blink-182 - All The Small Things', '')).toEqual({
+      artist: 'Blink-182',
+      title: 'All The Small Things',
+    })
+  })
+
+  test('converte le durate ISO di YouTube in secondi', () => {
+    expect(parseYouTubeDuration('PT3M58S')).toBe(238)
+    expect(parseYouTubeDuration('PT1H2M3S')).toBe(3723)
+    expect(parseYouTubeDuration('PT45S')).toBe(45)
+    expect(parseYouTubeDuration('P1DT2H')).toBe(93600)
+    expect(parseYouTubeDuration('')).toBeUndefined()
+  })
+
+  test('legge i tempi LRC e sceglie il ritornello con i tempi parola per parola', () => {
+    const lines = parseSyncedLyrics(syncedLyrics, 120)
+    expect(lines.length).toBe(10)
+    expect(lines[0]!.start).toBe(5)
+    expect(lines[0]!.end).toBe(7.5)
+    const round = pickTimedRound(lines, 10, { answerMinChars: 3, answerMaxChars: 10 }, plainLyrics)
     expect(round).not.toBeNull()
     expect(round!.lyric).toBe('E camminiamo insieme verso il mare')
     expect(round!.guessLyric).toBe('E il vento ___ forte sulla pelle')
     expect(wordsBeforeBlank(round!.guessLyric)).toBeGreaterThanOrEqual(3)
     expect(round!.answer).toBe('soffia')
+    expect(round!.start).toBe(24.75)
+    const words = tokenizeWords(round!.lyric)
+    expect(round!.timings.length).toBe(words.length)
+    expect(round!.timings[0]!).toBeCloseTo(0.25, 5)
+    for (let index = 1; index < round!.timings.length; index++) {
+      expect(round!.timings[index]!).toBeGreaterThan(round!.timings[index - 1]!)
+    }
   })
 
-  test('usa il testo semplice, costruisce il brano e scarta chi non ha anteprima', () => {
-    const plainLyrics = [
-      'Prima strofa di prova con parole',
-      'Seconda riga della strofa iniziale',
-      '',
-      'Ritornello che ripete una frase',
-      'E poi il cuore batte forte nella notte',
-      '',
-      'Ritornello che ripete una frase',
-      'E poi il cuore batte forte nella notte',
+  test('usa i tempi parola per parola del lyricsfile YAML', () => {
+    const yaml = [
+      "version: '1.0'",
+      'lines:',
+      '- text: Prima riga di prova',
+      '  start_ms: 10000',
+      '  end_ms: 12000',
+      '  words:',
+      "  - text: 'Prima '",
+      '    start_ms: 10000',
+      "  - text: 'riga '",
+      '    start_ms: 10600',
+      "  - text: 'di '",
+      '    start_ms: 11000',
+      '  - text: prova',
+      '    start_ms: 11400',
+      '- text: Seconda riga importante',
+      '  start_ms: 13000',
+      '  end_ms: 15000',
+      '  words: []',
     ].join('\n')
-    const round = pickPlaylistRound({ plainLyrics }, { answerMinChars: 3, answerMaxChars: 10 })
-    expect(round?.lyric).toBe('Ritornello che ripete una frase')
-    expect(round?.guessLyric).toContain('___')
+    const lines = parseWordSync(yaml, 60)
+    expect(lines.length).toBe(2)
+    expect(lines[0]!.start).toBe(10)
+    expect(lines[0]!.end).toBe(12)
+    expect(lines[0]!.wordTimes).toEqual([10, 10.6, 11, 11.4])
+    expect(lines[1]!.wordTimes!.length).toBe(3)
+    expect(lines[1]!.wordTimes![0]!).toBeCloseTo(13, 5)
+    expect(lines[1]!.wordTimes![2]!).toBeCloseTo(13 + 4 / 3, 5)
+  })
+
+  test('costruisce il brano da playlist con audio YouTube e testi sincronizzati', () => {
     const base = {
-      track: { id: 'abc123', title: 'Brano', artist: 'Artista' },
-      apple: {
-        previewUrl: 'https://audio.example/preview.m4a',
-        artwork: 'https://image.example/cover.jpg',
-      },
-      lyrics: { syncedLyrics },
+      video: { id: 'dQw4w9WgXcQ', title: 'Estate', artist: 'Artista', durationSec: 120 },
+      lyrics: { syncedLyrics, plainLyrics },
       playlistId: 'pl1',
       playlistName: 'Playlist test',
       settings: { answerMinChars: 3, answerMaxChars: 10 },
+      listenSeconds: 10,
     }
     const song = buildPlaylistSong(base)
     expect(song).not.toBeNull()
     expect(song!.themeId).toBe('playlist:pl1')
     expect(song!.themeName).toBe('Playlist test')
-    expect(song!.previewUrl).toBe('https://audio.example/preview.m4a')
+    expect(song!.youtubeId).toBe('dQw4w9WgXcQ')
+    expect(song!.previewUrl).toBeUndefined()
     expect(song!.previewStart).toBe(0)
-    expect(song!.youtubeId).toMatch(/^[A-Za-z0-9_-]{11}$/)
-    expect(buildPlaylistSong({ ...base, apple: { previewUrl: '' } })).toBeNull()
+    expect(song!.start).toBe(24.75)
+    expect(song!.artwork).toContain('i.ytimg.com')
+    expect(song!.lyricTimings!.length).toBe(tokenizeWords(song!.lyric).length)
+    expect(buildPlaylistSong({ ...base, video: { ...base.video, id: 'corto' } })).toBeNull()
     expect(buildPlaylistSong({ ...base, lyrics: {} })).toBeNull()
   })
 })

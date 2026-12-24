@@ -1,26 +1,30 @@
 import type { DailySong, GameSettings } from './types'
 
-export type PlaylistTrack = {
-  id: string
-  title: string
-  artist: string
-  durationMs?: number
-  cover?: string
-}
-
-export type AppleTrackMatch = {
-  previewUrl: string
-  artwork?: string
-  trackTimeMillis?: number
-}
-
 export type PlaylistLyrics = {
   syncedLyrics?: string | null
+  lyricsfile?: string | null
   plainLyrics?: string | null
 }
 
-const TOKEN_RE = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu
-const WORD_RE = /[\p{L}]+(?:['’][\p{L}]+)*/gu
+export type PlaylistVideo = {
+  id: string
+  title: string
+  artist: string
+  durationSec: number
+  thumbnail?: string
+}
+
+/** Riga di testo con tempi in secondi dall'inizio della canzone. */
+export type TimedLine = {
+  start: number
+  end: number
+  text: string
+  /** Tempo (secondi dall'inizio del brano) di ogni parola, se disponibile. */
+  wordTimes?: number[]
+}
+
+const TOKEN_SOURCE = /[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu
+const WORD_SOURCE = /[\p{L}]+(?:['’][\p{L}]+)*/gu
 
 const STOPWORDS = new Set([
   // inglese
@@ -47,11 +51,11 @@ const STOPWORDS = new Set([
   'altre', 'molto', 'poco', 'tanto', 'quanto', 'cosi', 'bene', 'male', 'ora', 'adesso',
   'mai', 'sempre', 'qui', 'qua', 'li', 'la', 'le', 'lo', 'il', 'un', 'di', 'da', 'in',
   'su', 'tra', 'fra', 'ed', 'ma', 'se', 'noi', 'voi', 'loro', 'me', 'te', 'si', 'ci',
-  'vi', 'ne', 'al', 'del', 'col', 'sul', 'perche', 'davvero', 'proprio', 'essere',
-  'stare', 'stato', 'stata', 'stati', 'state', 'fare', 'fatto', 'fatta', 'dire', 'detto',
-  'detta', 'andare', 'andato', 'venire', 'venuto', 'vedere', 'visto', 'sentire', 'sentito',
+  'vi', 'ne', 'al', 'col', 'perche', 'davvero', 'proprio', 'stare', 'stato', 'stata',
+  'stati', 'state', 'fare', 'fatto', 'fatta', 'dire', 'detto', 'detta', 'andare', 'andato',
+  'venire', 'venuto', 'vedere', 'visto', 'sentire', 'sentito',
   // spagnolo e francese
-  'que', 'los', 'las', 'una', 'unos', 'unas', 'por', 'para', 'como', 'pero', 'mas',
+  'que', 'los', 'las', 'unos', 'unas', 'por', 'para', 'como', 'pero', 'mas',
   'sus', 'nada', 'todo', 'todos', 'toda', 'todas', 'esta', 'este', 'esto', 'estos',
   'estas', 'soy', 'eres', 'somos', 'tengo', 'tienes', 'tiene', 'hacer', 'querer',
   'les', 'des', 'une', 'dans', 'pour', 'pas', 'plus', 'qui', 'quoi', 'avec', 'sur',
@@ -63,7 +67,12 @@ function stripAccents(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
 }
 
-/** Forma compatta per confrontare titoli e artisti tra playlist, Apple e LRCLIB. */
+/** Parole di un testo, con lo stesso schema usato dal player per l'evidenziazione. */
+export function tokenizeWords(text: string): string[] {
+  return text.match(new RegExp(TOKEN_SOURCE.source, 'gu')) ?? []
+}
+
+/** Forma compatta per confrontare titoli e artisti tra playlist, YouTube e LRCLIB. */
 export function normalizeForMatch(value: string): string {
   return stripAccents(value)
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
@@ -85,57 +94,218 @@ export function isUsableLyricLine(text: string): boolean {
   if (/instrumental|strumentale/i.test(line)) return false
   if (/^(?:(?:la|na|oh|ooh|ah|eh|yeah|hey|mm+|uh+|ay+|woah|whoa|pa|da|ra|ta|doo|ooh)\b[\s,.!?\-]*)+$/i.test(line))
     return false
-  const words = line.match(WORD_RE)
+  const words = line.match(new RegExp(WORD_SOURCE.source, 'gu'))
   return Boolean(words && words.length >= 3)
 }
 
-function parseSyncedStanzas(synced: string): string[][] {
-  const stanzas: string[][] = []
-  let current: string[] = []
-  let lastTime = -Infinity
-  for (const rawLine of synced.split(/\r?\n/)) {
-    const match = /^\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]\s*(.*)$/.exec(rawLine.trim())
-    if (!match) continue
-    const time = Number(match[1]) * 60 + Number(match[2]!.replace(':', '.'))
-    const text = match[3]!.trim()
-    if (!isUsableLyricLine(text)) continue
-    if (current.length > 0 && time - lastTime > 12) {
-      stanzas.push(current)
-      current = []
-    }
-    current.push(text)
-    lastTime = time
+/**
+ * Ricava artista e titolo dal titolo di un video YouTube.
+ * Esempi: "Radiohead - Creep (Official Video)" → artista Radiohead, titolo Creep.
+ * Senza " - " usa il nome del canale come artista.
+ */
+export function parseVideoTitle(rawTitle: string, channel = ''): { artist: string; title: string } {
+  const raw = rawTitle.replace(/\s+/g, ' ').trim()
+  const cleanedChannel = channel
+    .replace(/\s*-\s*Topic\s*$/i, '')
+    .replace(/\s*VEVO\s*$/i, '')
+    .replace(/\s*(?:Official|Officiel)\s*$/i, '')
+    .replace(/^Official\s+/i, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  const stripped = raw.replace(/\s*[([][^)\]]*[)\]]/g, ' ').replace(/\s+/g, ' ').trim()
+  const parts = stripped.split(/\s+[-–—]\s+/)
+  let artist = ''
+  let title = ''
+  if (parts.length >= 2 && parts[0]!.trim() && parts.slice(1).join(' ').trim()) {
+    artist = parts[0]!.trim()
+    title = parts.slice(1).join(' - ').trim()
+  } else {
+    artist = cleanedChannel
+    title = stripped
   }
-  if (current.length > 0) stanzas.push(current)
-  return stanzas
+  if (!title) title = stripped
+  if (!artist) artist = cleanedChannel
+  return { artist: artist.slice(0, 120), title: title.slice(0, 120) }
 }
 
-function parsePlainStanzas(plain: string): string[][] {
-  const stanzas: string[][] = []
-  let current: string[] = []
-  for (const rawLine of plain.split(/\r?\n/)) {
-    const text = rawLine.trim()
-    if (!text || /^\[.*\]$/.test(text)) {
-      if (current.length > 0) {
-        stanzas.push(current)
-        current = []
+/** Durata ISO 8601 di YouTube ("PT3M58S") in secondi. */
+export function parseYouTubeDuration(iso: string): number | undefined {
+  const match = /^P(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?$/i.exec((iso ?? '').trim())
+  if (!match) return undefined
+  const days = Number(match[1] ?? 0)
+  const hours = Number(match[2] ?? 0)
+  const minutes = Number(match[3] ?? 0)
+  const seconds = Number(match[4] ?? 0)
+  const total = days * 86400 + hours * 3600 + minutes * 60 + seconds
+  return total > 0 ? total : undefined
+}
+
+/** Timestamp LRC "[mm:ss.xx]" o "[mm:ss]" in secondi. */
+function lrcTime(minutes: string, seconds: string, fraction?: string): number {
+  return Number(minutes) * 60 + Number(seconds) + (fraction ? Number(`0.${fraction}`) : 0)
+}
+
+type TimedRaw = { time: number; text: string; order: number }
+
+/** Converte il testo LRC di LRCLIB in righe con inizio e fine. */
+export function parseSyncedLyrics(synced: string, durationSec?: number): TimedLine[] {
+  const raw: TimedRaw[] = []
+  let offsetSec = 0
+  for (const rawLine of synced.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    const off = /^\[offset:\s*([+-]?\d+)\]/i.exec(line)
+    if (off) {
+      offsetSec = Number(off[1]) / 1000
+      continue
+    }
+    const stamps: number[] = []
+    const re = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g
+    let consumed = 0
+    let match: RegExpExecArray | null
+    while ((match = re.exec(line))) {
+      if (match.index !== consumed) break
+      stamps.push(lrcTime(match[1]!, match[2]!, match[3]))
+      consumed = re.lastIndex
+    }
+    if (stamps.length === 0) continue
+    const text = line.slice(consumed).trim()
+    for (const stamp of stamps) {
+      raw.push({ time: Math.max(0, stamp - offsetSec), text, order: raw.length })
+    }
+  }
+  raw.sort((a, b) => a.time - b.time || a.order - b.order)
+  const lines: TimedLine[] = []
+  for (let index = 0; index < raw.length; index++) {
+    const entry = raw[index]!
+    let end = durationSec && durationSec > entry.time ? durationSec : entry.time + 5
+    for (let next = index + 1; next < raw.length; next++) {
+      if (raw[next]!.time > entry.time + 0.05) {
+        end = raw[next]!.time
+        break
+      }
+    }
+    if (end <= entry.time) end = entry.time + 1
+    if (!entry.text || !isUsableLyricLine(entry.text)) continue
+    lines.push({ start: entry.time, end, text: entry.text.replace(/\s+/g, ' ') })
+  }
+  return lines
+}
+
+function yamlScalar(value: string): string {
+  const text = value.trim()
+  if (text.startsWith("'") && text.endsWith("'") && text.length >= 2) {
+    return text.slice(1, -1).replace(/''/g, "'")
+  }
+  if (text.startsWith('"') && text.endsWith('"') && text.length >= 2) {
+    try {
+      return JSON.parse(text) as string
+    } catch {
+      return text.slice(1, -1)
+    }
+  }
+  return text
+}
+
+/** Allinea i tempi delle parole ai token della riga; se non combaciano, interpola. */
+function wordTimesForLine(text: string, start: number, end: number, words: { text: string; time: number }[]): number[] {
+  const tokens = tokenizeWords(text)
+  if (tokens.length === 0) return []
+  if (words.length > 0) {
+    const times: number[] = []
+    for (const word of words) {
+      for (let count = tokenizeWords(word.text).length; count > 0; count--) times.push(word.time)
+    }
+    if (times.length === tokens.length) return times
+  }
+  const span = Math.max(0.3, end - start)
+  return tokens.map((_, index) => start + (span * index) / Math.max(1, tokens.length))
+}
+
+/**
+ * Converte il lyricsfile YAML di LRCLIB (righe con start_ms, end_ms e, se presenti,
+ * words con start_ms) in righe con tempi.
+ */
+export function parseWordSync(lyricsfile: string, durationSec?: number): TimedLine[] {
+  type Entry = {
+    text: string
+    startMs?: number
+    endMs?: number
+    words: { text: string; startMs?: number }[]
+  }
+  const entries: Entry[] = []
+  let current: Entry | null = null
+  let inWords = false
+  let inLines = false
+  for (const rawLine of lyricsfile.split(/\r?\n/)) {
+    if (/^lines:\s*$/.test(rawLine)) {
+      inLines = true
+      continue
+    }
+    if (!inLines) continue
+    const topEntry = /^-\s+text:\s*(.*)$/.exec(rawLine)
+    if (topEntry) {
+      current = { text: yamlScalar(topEntry[1] ?? ''), words: [] }
+      entries.push(current)
+      inWords = false
+      continue
+    }
+    if (!current) continue
+    if (/^\s+words:\s*$/.test(rawLine)) {
+      inWords = true
+      continue
+    }
+    const wordEntry = /^\s+-\s+text:\s*(.*)$/.exec(rawLine)
+    if (wordEntry) {
+      current.words.push({ text: yamlScalar(wordEntry[1] ?? '') })
+      inWords = true
+      continue
+    }
+    const start = /^(\s+)start_ms:\s*(\d+)/.exec(rawLine)
+    if (start) {
+      const indent = start[1]!.length
+      const value = Number(start[2])
+      if (indent <= 2 || current.words.length === 0) {
+        current.startMs = value
+        inWords = false
+      } else {
+        current.words[current.words.length - 1]!.startMs = value
       }
       continue
     }
-    if (!isUsableLyricLine(text)) continue
-    current.push(text)
+    const end = /^\s+end_ms:\s*(\d+)/.exec(rawLine)
+    if (end) {
+      current.endMs = Number(end[1])
+      inWords = false
+    }
   }
-  if (current.length > 0) stanzas.push(current)
-  return stanzas
+  const out: TimedLine[] = []
+  for (let index = 0; index < entries.length; index++) {
+    const entry = entries[index]!
+    const text = entry.text.replace(/\s+/g, ' ').trim()
+    if (entry.startMs === undefined || !text || !isUsableLyricLine(text)) continue
+    const start = entry.startMs / 1000
+    let end = entry.endMs !== undefined ? entry.endMs / 1000 : undefined
+    if (end === undefined || end <= start) {
+      const nextStart = entries.slice(index + 1).find((item) => item.startMs !== undefined)?.startMs
+      end = nextStart !== undefined && nextStart / 1000 > start ? nextStart / 1000 : durationSec && durationSec > start ? durationSec : start + 3
+    }
+    const words = entry.words
+      .filter((word) => word.startMs !== undefined && word.text.trim())
+      .map((word) => ({ text: word.text, time: word.startMs! / 1000 }))
+    out.push({ start, end, text, wordTimes: wordTimesForLine(text, start, end, words) })
+  }
+  out.sort((a, b) => a.start - b.start)
+  return out
 }
 
 type Blanked = { guessLyric: string; answer: string }
 
 function blankLine(line: string, settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>): Blanked | null {
   const tokens: { text: string; index: number; length: number }[] = []
-  TOKEN_RE.lastIndex = 0
+  const re = new RegExp(TOKEN_SOURCE.source, 'gu')
   let match: RegExpExecArray | null
-  while ((match = TOKEN_RE.exec(line))) {
+  while ((match = re.exec(line))) {
     tokens.push({ text: match[0], index: match.index, length: match[0].length })
   }
   if (tokens.length < 4) return null
@@ -164,87 +334,211 @@ function blankLine(line: string, settings: Pick<GameSettings, 'answerMinChars' |
   return { guessLyric, answer: token.text.toLowerCase() }
 }
 
-function roundFromStanzas(
-  stanzas: string[][],
+type TimedRound = {
+  lyric: string
+  guessLyric: string
+  answer: string
+  start: number
+  timings: number[]
+}
+
+/**
+ * Divide le righe con tempi in strofe. Usa le righe vuote di plainLyrics
+ * (versi e ritornelli separati) e allinea i testi a quelli con tempi;
+ * se non coincidono, ripiega sugli intervalli di silenzio.
+ */
+function groupStanzas(lines: TimedLine[], plainLyrics?: string | null): TimedLine[][] {
+  if (plainLyrics && plainLyrics.trim()) {
+    const plainTexts: string[] = []
+    const plainIds: number[] = []
+    let stanzaId = -1
+    let open = false
+    for (const rawLine of plainLyrics.split(/\r?\n/)) {
+      const text = rawLine.trim()
+      if (!text || /^\[.*\]$/.test(text)) {
+        open = false
+        continue
+      }
+      if (!isUsableLyricLine(text)) continue
+      if (!open) {
+        stanzaId++
+        open = true
+      }
+      plainTexts.push(normalizeForMatch(text))
+      plainIds.push(stanzaId)
+    }
+    const timedKeys = lines.map((line) => normalizeForMatch(line.text))
+    if (plainTexts.length > 0 && timedKeys.length === plainTexts.length && timedKeys.every((key, index) => key === plainTexts[index])) {
+      const groups: TimedLine[][] = []
+      let currentId = -1
+      let group: TimedLine[] = []
+      lines.forEach((line, index) => {
+        if (plainIds[index] !== currentId) {
+          if (group.length > 0) groups.push(group)
+          group = []
+          currentId = plainIds[index]!
+        }
+        group.push(line)
+      })
+      if (group.length > 0) groups.push(group)
+      return groups
+    }
+    // Allineamento parziale: ogni riga con tempi va alla strofa della riga uguale più vicina.
+    const byStanza = new Map<number, TimedLine[]>()
+    let pointer = 0
+    for (let index = 0; index < timedKeys.length; index++) {
+      const key = timedKeys[index]!
+      let found = -1
+      for (let scan = pointer; scan < Math.min(plainTexts.length, pointer + 6); scan++) {
+        if (plainTexts[scan] === key) {
+          found = scan
+          break
+        }
+      }
+      if (found < 0) continue
+      pointer = found + 1
+      const id = plainIds[found]!
+      const list = byStanza.get(id)
+      if (list) list.push(lines[index]!)
+      else byStanza.set(id, [lines[index]!])
+    }
+    if (byStanza.size > 0) return [...byStanza.values()]
+  }
+  const stanzas: TimedLine[][] = []
+  let current: TimedLine[] = []
+  let previousEnd = -Infinity
+  for (const line of lines) {
+    if (current.length > 0 && line.start - previousEnd > 12) {
+      stanzas.push(current)
+      current = []
+    }
+    current.push(line)
+    previousEnd = Math.max(previousEnd, line.end)
+  }
+  if (current.length > 0) stanzas.push(current)
+  return stanzas
+}
+
+function timingsFor(heard: TimedLine[], listenStart: number): number[] | null {
+  const times: number[] = []
+  for (const line of heard) {
+    const tokens = tokenizeWords(line.text)
+    if (tokens.length === 0) continue
+    const local =
+      line.wordTimes && line.wordTimes.length === tokens.length
+        ? line.wordTimes
+        : tokens.map((_, index) => {
+            const span = Math.max(0.3, line.end - line.start)
+            return line.start + (span * index) / Math.max(1, tokens.length)
+          })
+    for (const time of local) times.push(Math.max(0, time - listenStart))
+  }
+  if (times.length === 0) return null
+  for (let index = 1; index < times.length; index++) {
+    if (times[index]! < times[index - 1]! + 0.04) times[index] = times[index - 1]! + 0.04
+  }
+  return times
+}
+
+/**
+ * Sceglie un ritornello (o la strofa più ripetuta) e prepara i versi da ascoltare
+ * con i tempi parola per parola, più il verso successivo da indovinare.
+ */
+export function pickTimedRound(
+  lines: TimedLine[],
+  listenSeconds: number,
   settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
-): { lyric: string; guessLyric: string; answer: string } | null {
-  if (stanzas.length === 0) return null
+  plainLyrics?: string | null,
+): TimedRound | null {
+  if (lines.length < 2) return null
+  const stanzas = groupStanzas([...lines].sort((a, b) => a.start - b.start), plainLyrics)
   const counts = new Map<string, number>()
-  const keyed = stanzas.map((lines) => {
-    const key = lines.map((line) => normalizeForMatch(line)).join(' | ')
+  const keyed = stanzas.map((stanza) => {
+    const key = stanza.map((line) => normalizeForMatch(line.text)).join(' | ')
     counts.set(key, (counts.get(key) ?? 0) + 1)
-    return { lines, key }
+    return { stanza, key }
   })
-  const ordered = [...keyed].sort((a, b) => {
+  keyed.sort((a, b) => {
     const diff = (counts.get(b.key) ?? 0) - (counts.get(a.key) ?? 0)
     if (diff !== 0) return diff
-    const aHasRange = a.lines.length >= 2 && a.lines.length <= 8 ? 1 : 0
-    const bHasRange = b.lines.length >= 2 && b.lines.length <= 8 ? 1 : 0
-    return bHasRange - aHasRange
+    const aOk = a.stanza.length >= 2 && a.stanza.length <= 8 ? 1 : 0
+    const bOk = b.stanza.length >= 2 && b.stanza.length <= 8 ? 1 : 0
+    return bOk - aOk
   })
-  for (const { lines } of ordered) {
-    for (let index = 0; index + 1 < lines.length; index++) {
-      const heard = lines[index]!
-      const next = lines[index + 1]!
-      if (heard.length > 180) continue
-      const blanked = blankLine(next, settings)
+  for (const { stanza } of keyed) {
+    if (stanza.length < 2) continue
+    for (let first = 0; first + 1 < stanza.length; first++) {
+      let last = first
+      while (
+        last + 1 < stanza.length &&
+        last + 1 - first < 4 &&
+        stanza[last + 1]!.end - stanza[first]!.start <= listenSeconds + 1.5
+      ) {
+        last++
+      }
+      const guessIndex = last + 1
+      if (guessIndex >= stanza.length) continue
+      const heard = stanza.slice(first, last + 1)
+      const heardText = heard.map((line) => line.text).join(' ')
+      if (heardText.length > 480) continue
+      const blanked = blankLine(stanza[guessIndex]!.text, settings)
       if (!blanked) continue
-      return { lyric: heard, guessLyric: blanked.guessLyric, answer: blanked.answer }
+      const listenStart = Math.max(0, Math.round((stanza[first]!.start - 0.25) * 100) / 100)
+      const timings = timingsFor(heard, listenStart)
+      if (!timings) continue
+      return {
+        lyric: heardText,
+        guessLyric: blanked.guessLyric.slice(0, 240),
+        answer: blanked.answer.slice(0, 30),
+        start: listenStart,
+        timings,
+      }
     }
   }
   return null
 }
 
-/** Sceglie due versi consecutivi (ritornello se possibile) e prepara la strofa da indovinare. */
-export function pickPlaylistRound(
-  lyrics: PlaylistLyrics,
-  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
-): { lyric: string; guessLyric: string; answer: string } | null {
-  if (lyrics.syncedLyrics?.trim()) {
-    const round = roundFromStanzas(parseSyncedStanzas(lyrics.syncedLyrics), settings)
-    if (round) return round
-  }
-  if (lyrics.plainLyrics?.trim()) {
-    return roundFromStanzas(parsePlainStanzas(lyrics.plainLyrics), settings)
-  }
-  return null
+/** Sceglie le righe con tempi: preferisce il lyricsfile (parola per parola), poi l'LRC. */
+export function timedLinesFor(lyrics: PlaylistLyrics, durationSec?: number): TimedLine[] {
+  const wordLines = lyrics.lyricsfile?.trim() ? parseWordSync(lyrics.lyricsfile, durationSec) : []
+  if (wordLines.length >= 2) return wordLines
+  const lrcLines = lyrics.syncedLyrics?.trim() ? parseSyncedLyrics(lyrics.syncedLyrics, durationSec) : []
+  return lrcLines.length >= 2 ? lrcLines : []
 }
 
 export function buildPlaylistSong(params: {
-  track: PlaylistTrack
-  apple: AppleTrackMatch
+  video: PlaylistVideo
   lyrics: PlaylistLyrics
   playlistId: string
   playlistName: string
   settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
+  listenSeconds: number
 }): DailySong | null {
-  const { track, apple, lyrics, playlistId, playlistName, settings } = params
-  if (!apple.previewUrl || !/^https?:\/\//i.test(apple.previewUrl)) return null
-  const title = track.title.trim().slice(0, 120)
-  const artist = track.artist.trim().slice(0, 120)
+  const { video, lyrics, playlistId, playlistName, settings, listenSeconds } = params
+  if (!/^[A-Za-z0-9_-]{11}$/.test(video.id)) return null
+  const title = video.title.trim().slice(0, 120)
+  const artist = video.artist.trim().slice(0, 120)
   if (!title || !artist) return null
-  const round = pickPlaylistRound(lyrics, settings)
+  const lines = timedLinesFor(lyrics, video.durationSec)
+  const round = pickTimedRound(lines, listenSeconds, settings, lyrics.plainLyrics)
   if (!round) return null
-  const youtubeSeed = track.id.replace(/[^A-Za-z0-9_-]/g, '')
-  if (!youtubeSeed) return null
-  const youtubeId = `${youtubeSeed}___________`.slice(0, 11)
-  const artwork = apple.artwork ?? track.cover
+  const artwork = video.thumbnail ?? `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`
   const song: DailySong = {
-    id: `pl-${playlistId}-${track.id}`.slice(0, 80),
+    id: `pl-${playlistId}-${video.id}`.slice(0, 80),
     themeId: `playlist:${playlistId}`,
     title,
     artist,
-    youtubeId,
-    start: 0,
+    youtubeId: video.id,
+    start: round.start,
     lyric: round.lyric.slice(0, 480),
-    guessLyric: round.guessLyric.slice(0, 240),
-    answer: round.answer.slice(0, 30),
+    lyricTimings: round.timings,
+    guessLyric: round.guessLyric,
+    answer: round.answer,
     accepted: [],
     enabled: true,
-    previewUrl: apple.previewUrl,
     previewStart: 0,
     themeName: playlistName.slice(0, 50),
   }
-  if (artwork && /^https?:\/\//i.test(artwork)) song.artwork = artwork
+  if (/^https?:\/\//i.test(artwork)) song.artwork = artwork
   return song
 }

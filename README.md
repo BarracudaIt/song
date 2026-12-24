@@ -6,7 +6,7 @@ Sito statico (Vite + React 19 + TypeScript) pronto per GitHub Pages: un quiz mus
 
 - **8 temi**: Hit Inglesi, Hit Italiane, Hit Italiane Anni 80, Italia Dance 2000, Italia Anni 90, Rock Anni 80–2000, Pop Anni 80–2000 e Hip Hop & Rap Anni 80–2000, con 83 brani verificati (titolo, artista, anteprima audio di 30 secondi, copertina, secondo di partenza, testo continuo sentito durante l'ascolto, strofa successiva con `___` e risposta; il link YouTube resta come riferimento).
 - **Ricerca nel catalogo**: nella home una barra di ricerca filtra i brani per titolo, artista o tema; un clic su un risultato avvia subito una sfida veloce da un brano.
-- **Categoria Playlist (Deezer)**: una barra di ricerca dedicata cerca playlist pubbliche su Deezer; scegliendo un risultato il gioco prepara i round con le canzoni della playlist (testo da LRCLIB, anteprima e copertina da Apple iTunes). Non serve alcun account o chiave.
+- **Categoria Playlist (YouTube)**: una barra di ricerca dedicata cerca playlist pubbliche su YouTube; scegliendo un risultato il gioco prepara i round con tutte le canzoni giocabili della playlist, con il player YouTube e il testo sincronizzato parola per parola (tempi da LRCLIB). Serve una chiave API gratuita di YouTube Data API v3, salvata solo nel browser.
 - **Sfida veloce** (5 canzoni a caso, tema singolo o mix) con una bustina salvata nel browser: i brani non si ripetono finché non finisce il catalogo del tema. **Daily Challenge** da 10 canzoni, bilanciata tra i temi e uguale per tutti.
 - **Archivio delle daily**: ogni giorno la sfida viene salvata come fotografia completa dei brani. Le sfide passate restano giocabili e resistono a modifiche o eliminazioni del catalogo.
 - **Punteggio**: punti base + bonus serie per risposte consecutive. Il bonus velocità non si applica più: il testo si svela dopo i secondi di pensiero. Record salvati nel browser.
@@ -52,13 +52,20 @@ Il pulsante **Salva modifiche**:
 - se la connessione GitHub è completa, crea un commit su `public/data/site.json`;
 - altrimenti salva solo nel `localStorage` di quel browser e mostra un avviso.
 
-## Categoria Playlist (Deezer)
+## Categoria Playlist (YouTube)
 
-La sezione **Playlist** della home cerca playlist pubbliche con l'API pubblica di Deezer, senza un server e senza account. Deezer non permette chiamate `fetch` dal browser (manca l'header CORS), ma risponde in JSONP: il sito carica la risposta come script con un callback temporaneo.
+La sezione **Playlist** della home cerca playlist pubbliche con la **YouTube Data API v3** e riproduce i brani con il player YouTube incorporato. Al primo uso serve una chiave API gratuita di Google, salvata solo nel `localStorage` del browser:
 
-La barra di ricerca mostra nome, proprietario e numero di brani delle playlist trovate. Selezionando una playlist, per ogni brano vengono cercati l'anteprima audio Apple e il testo su LRCLIB; i brani senza anteprima o senza testo vengono saltati. Le canzoni giocabili usano il ritornello (o la strofa ripetuta): il primo verso è il testo da leggere, il verso successivo con `___` è la strofa da indovinare, senza `lyricTimings` e con `previewStart` a 0. Le anteprime di Apple e Deezer sono estratti di 30 secondi presi in un punto qualsiasi della canzone (misurato: da 16 a 187 secondi), quindi per i brani da playlist il testo non scorre durante l'ascolto: compare alla fine dei secondi di ascolto, insieme alla strofa da completare. La sincronizzazione parola per parola resta solo per i brani del catalogo interno, che hanno `lyricTimings` verificati a mano.
+1. Apri [console.cloud.google.com](https://console.cloud.google.com/) e crea un progetto.
+2. In **API e servizi → Libreria** attiva **YouTube Data API v3**.
+3. In **API e servizi → Credenziali** crea una chiave API. Consigliato: limitala a YouTube Data API v3 e aggiungi tra i siti web consentiti l'indirizzo del sito.
+4. Incolla la chiave nella sezione Playlist.
 
-Spotify non è più usato: l'API Web richiede un'app personale con Spotify Premium e l'account in allowlist, e le playlist ufficiali di Spotify non sono leggibili. SoundCloud non è incluso: la registrazione di nuove app è chiusa e non offre un catalogo pubblico usabile senza credenziali.
+La barra di ricerca mostra nome, proprietario e numero di brani delle playlist trovate. Scegliendo una playlist, il gioco legge **tutti** i video della playlist (pagina per pagina), scarta i video non incorporabili e i brani senza testo sincronizzato, e prepara un round per ogni brano giocabile nell'ordine della playlist. I testi vengono da LRCLIB (LRC o lyricsfile con tempi parola per parola) e vengono accettati solo se la durata del testo è vicina a quella del video (±6 secondi).
+
+Ogni round usa il ritornello (o la strofa più ripetuta, riconosciuta dalle righe vuote di `plainLyrics`): il verso da ascoltare parte al secondo del testo LRC (`start`), `lyricTimings` contiene i tempi di ogni parola relativi a quel secondo, e il verso successivo con `___` è la strofa da indovinare. Durante l'ascolto il player YouTube va avanti per `listenSeconds` e le parole si accendono seguendo i tempi; il video è visibile nell'area del palco e i controlli restano quelli del sito (play, pausa, Riascolta, volume).
+
+Limiti gratuiti di Google: 100 ricerche al giorno (bucket `search.list`), 10.000 unità al giorno per le altre chiamate (1 unità per ogni 50 brani della playlist e per ogni 50 dettagli video) e circa 100 richieste al minuto per le chiamate senza `search`. Alcuni video non permettono la riproduzione incorporata o non sono disponibili in un Paese: in quel caso il round offre Salta brano. Deezer non è più usato: la sua API pubblica senza chiave chiude a gennaio 2027. Spotify richiede un'app personale con Premium e allowlist; SoundCloud non offre un catalogo pubblico usabile senza credenziali.
 
 ## Collegare GitHub e salvare con il token
 
@@ -107,13 +114,13 @@ vite.config.ts                 React + base './' + porta 3001
 src/shared/types.ts            tipi condivisi (config, brani, daily, colori, punteggi)
 src/shared/defaults.ts         colori, palette, impostazioni, temi e 83 brani predefiniti
 src/shared/game.ts             normalizzazione risposte, punteggio, daily, validazione, coerce
-src/shared/playlist.ts         round automatici da playlist: testi, strofa da indovinare, brano
+src/shared/playlist.ts         round automatici da playlist: titoli YouTube, tempi LRC/word-sync, strofa da indovinare, brano
 src/shared/github.ts           API Contents GitHub (test, load, save) ed errori in italiano
-src/client/playlist.ts         Deezer (JSONP), ricerca playlist e brani, anteprime Apple e testi LRCLIB
+src/client/playlist.ts         YouTube Data API v3, ricerca playlist, tutti i brani, testi LRCLIB
 src/client/App.tsx             avvio, configurazione, viste, statistiche, volume
 src/client/components/Home.tsx     home dinamica
-src/client/components/PlaylistSection.tsx  categoria Playlist: ricerca playlist Deezer e avvio partita
-src/client/components/Game.tsx     anteprima audio con copertina, timer, Riascolta, fase di pensiero, scelta Giusta/Sbagliata, risultato
+src/client/components/PlaylistSection.tsx  categoria Playlist: chiave API, ricerca playlist YouTube e avvio partita
+src/client/components/Game.tsx     anteprima audio con copertina o player YouTube, timer, Riascolta, fase di pensiero, scelta Giusta/Sbagliata, risultato
 src/client/components/Summary.tsx  riepilogo e record
 src/client/components/Admin.tsx    pannello admin (generali, temi, colori, GitHub)
 src/client/components/AdminSongs.tsx  catalogo brani e archivio daily

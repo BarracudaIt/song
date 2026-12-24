@@ -44,7 +44,65 @@ export type GameSession = {
 }
 
 type Phase = 'ready' | 'listening' | 'guessing' | 'choosing' | 'result'
-type Engine = 'audio-loading' | 'audio' | 'error'
+type Engine = 'audio-loading' | 'audio' | 'yt-loading' | 'yt' | 'error'
+
+type YTPlayer = {
+  playVideo: () => void
+  pauseVideo: () => void
+  seekTo: (seconds: number, allowSeekAhead: boolean) => void
+  getCurrentTime: () => number
+  getDuration: () => number
+  setVolume: (volume: number) => void
+  mute: () => void
+  unMute: () => void
+  destroy: () => void
+}
+
+type YTNamespace = {
+  Player: new (
+    element: HTMLElement | string,
+    options: {
+      videoId?: string
+      playerVars?: Record<string, string | number>
+      events?: {
+        onReady?: () => void
+        onStateChange?: (event: { data: number }) => void
+        onError?: (event: { data: number }) => void
+      }
+    },
+  ) => YTPlayer
+}
+
+let ytApiPromise: Promise<YTNamespace> | null = null
+
+/** Carica una sola volta l'API del player YouTube. */
+function loadYouTubeApi(): Promise<YTNamespace> {
+  const scope = window as unknown as { YT?: YTNamespace; onYouTubeIframeAPIReady?: () => void }
+  if (scope.YT?.Player) return Promise.resolve(scope.YT)
+  if (!ytApiPromise) {
+    ytApiPromise = new Promise<YTNamespace>((resolve, reject) => {
+      const previous = scope.onYouTubeIframeAPIReady
+      scope.onYouTubeIframeAPIReady = () => {
+        try {
+          previous?.()
+        } catch {
+          // ignore
+        }
+        if (scope.YT?.Player) resolve(scope.YT)
+        else reject(new Error('YouTube non è disponibile in questo momento.'))
+      }
+      const script = document.createElement('script')
+      script.src = 'https://www.youtube.com/iframe_api'
+      script.async = true
+      script.onerror = () => {
+        ytApiPromise = null
+        reject(new Error('YouTube non è raggiungibile. Controlla la connessione e riprova.'))
+      }
+      document.head.appendChild(script)
+    })
+  }
+  return ytApiPromise
+}
 type Outcome = {
   correct: boolean
   points: number
@@ -140,17 +198,27 @@ export function GameScreen({
             </span>
           </div>
         </div>
-        <div className="hud-dots" aria-hidden="true">
-          {session.songs.map((song, index) => {
-            const done = results[index]
-            return (
-              <span
-                key={`${song.id}-${index}`}
-                className={`hud-dot${done ? (done.correct ? ' is-ok' : ' is-no') : index === roundIndex ? ' is-current' : ''}`}
-              />
-            )
-          })}
-        </div>
+        {session.songs.length <= 40 ? (
+          <div className="hud-dots" aria-hidden="true">
+            {session.songs.map((song, index) => {
+              const done = results[index]
+              return (
+                <span
+                  key={`${song.id}-${index}`}
+                  className={`hud-dot${done ? (done.correct ? ' is-ok' : ' is-no') : index === roundIndex ? ' is-current' : ''}`}
+                />
+              )
+            })}
+          </div>
+        ) : (
+          <div className="hud-dots hud-dots--count" aria-hidden="true">
+            <span className="hud-dot-count">
+              {Math.min(results.length + (results.length >= session.songs.length ? 0 : 1), session.songs.length)}
+              {' / '}
+              {session.songs.length}
+            </span>
+          </div>
+        )}
         <div className="hud-right">
           {streak >= 2 && (
             <span className="hud-streak">
@@ -208,21 +276,30 @@ function RoundPlayer({
   const listenMs = settings.listenSeconds * 1000
   const guessMs = settings.guessSeconds * 1000
   const hasPreview = Boolean(song.previewUrl)
-  const previewStartAt = Math.max(0, song.previewStart ?? 0)
+  const usesYouTube =
+    !hasPreview && Boolean(song.youtubeId) && Boolean(song.themeId?.startsWith('playlist:'))
+  const previewStartAt = usesYouTube
+    ? Math.max(0, song.start ?? 0)
+    : Math.max(0, song.previewStart ?? 0)
+  const initialEngine: Engine = hasPreview ? 'audio-loading' : usesYouTube ? 'yt-loading' : 'error'
 
   const [phase, setPhase] = useState<Phase>('ready')
   const phaseRef = useRef<Phase>('ready')
-  const [engine, setEngine] = useState<Engine>(hasPreview ? 'audio-loading' : 'error')
-  const engineRef = useRef<Engine>(hasPreview ? 'audio-loading' : 'error')
+  const [engine, setEngine] = useState<Engine>(initialEngine)
+  const engineRef = useRef<Engine>(initialEngine)
   const [audioReady, setAudioReady] = useState(false)
   const [audioPlaying, setAudioPlaying] = useState(false)
   const audioPlayingRef = useRef(false)
+  const [ytPlaying, setYtPlaying] = useState(false)
+  const ytPlayingRef = useRef(false)
   const [userPaused, setUserPaused] = useState(false)
   const userPausedRef = useRef(false)
   const [playerError, setPlayerError] = useState<string | null>(
-    hasPreview ? null : "Questo brano non ha un'anteprima audio.",
+    hasPreview || usesYouTube ? null : "Questo brano non ha un'anteprima audio.",
   )
   const [retryKey, setRetryKey] = useState(0)
+  const ytHostRef = useRef<HTMLDivElement>(null)
+  const ytPlayerRef = useRef<YTPlayer | null>(null)
 
   const [listenRemaining, setListenRemaining] = useState(listenMs)
   const listenRemainingRef = useRef(listenMs)
@@ -255,13 +332,22 @@ function RoundPlayer({
       changeEngine('error')
       setPlayerError(
         message ??
-          "L'anteprima audio non è riproducibile in questo momento. Riprova o salta il brano.",
+          "L'audio non è riproducibile in questo momento. Riprova o salta il brano.",
       )
       try {
         audioRef.current?.pause()
       } catch {
         // ignore
       }
+      try {
+        ytPlayerRef.current?.pauseVideo()
+      } catch {
+        // ignore
+      }
+      audioPlayingRef.current = false
+      setAudioPlaying(false)
+      ytPlayingRef.current = false
+      setYtPlaying(false)
     },
     [changeEngine],
   )
@@ -277,6 +363,13 @@ function RoundPlayer({
     } catch {
       // ignore
     }
+    try {
+      ytPlayerRef.current?.pauseVideo()
+    } catch {
+      // ignore
+    }
+    ytPlayingRef.current = false
+    setYtPlaying(false)
     guessDeadlineRef.current = performance.now() + guessMsRef.current
     setGuessRemaining(guessMsRef.current)
   }, [])
@@ -350,7 +443,128 @@ function RoundPlayer({
     }
   }, [changeEngine, engine, failAudio, retryKey])
 
+  function currentPlaybackTime(): number {
+    if (engineRef.current === 'yt') {
+      try {
+        return ytPlayerRef.current?.getCurrentTime() ?? previewStartRef.current
+      } catch {
+        return previewStartRef.current
+      }
+    }
+    return audioRef.current?.currentTime ?? previewStartRef.current
+  }
+
+  // ---------- Player YouTube (brani da playlist: audio completo, testo sincronizzato) ----------
+
+  useEffect(() => {
+    if (!usesYouTube || engineRef.current !== 'yt-loading') return
+    let cancelled = false
+    let player: YTPlayer | null = null
+    const host = ytHostRef.current
+    if (!host) {
+      failAudio('Video non disponibile.')
+      return
+    }
+    void (async () => {
+      try {
+        const YT = await loadYouTubeApi()
+        if (cancelled) return
+        host.innerHTML = ''
+        const mount = document.createElement('div')
+        host.appendChild(mount)
+        player = new YT.Player(mount, {
+          videoId: song.youtubeId,
+          playerVars: {
+            controls: 0,
+            disablekb: 1,
+            fs: 0,
+            modestbranding: 1,
+            rel: 0,
+            playsinline: 1,
+            iv_load_policy: 3,
+            start: Math.max(0, Math.floor(previewStartRef.current)),
+          },
+          events: {
+            onReady: () => {
+              if (cancelled || !player) return
+              ytPlayerRef.current = player
+              const nextVolume = Math.min(100, Math.max(0, Math.round(volumeRef.current)))
+              try {
+                player.setVolume(nextVolume)
+                if (nextVolume === 0) player.mute()
+                player.seekTo(previewStartRef.current, true)
+              } catch {
+                // ignore
+              }
+              setAudioReady(true)
+              changeEngine('yt')
+            },
+            onStateChange: (event) => {
+              if (cancelled) return
+              const state = event.data
+              if (state === 1) {
+                ytPlayingRef.current = true
+                setYtPlaying(true)
+              } else if (state === 2) {
+                ytPlayingRef.current = false
+                setYtPlaying(false)
+                if (phaseRef.current === 'listening' && !userPausedRef.current) {
+                  userPausedRef.current = true
+                  setUserPaused(true)
+                }
+              } else if (state === 0) {
+                ytPlayingRef.current = false
+                setYtPlaying(false)
+                if (phaseRef.current === 'listening') finishListening()
+              } else if (state === 5 || state === -1) {
+                ytPlayingRef.current = false
+                setYtPlaying(false)
+              }
+            },
+            onError: () => {
+              if (cancelled) return
+              failAudio(
+                'Questo video non permette la riproduzione incorporata. Salta il brano o riprova.',
+              )
+            },
+          },
+        })
+      } catch (error) {
+        if (cancelled) return
+        failAudio(error instanceof Error ? error.message : 'Video non disponibile.')
+      }
+    })()
+    return () => {
+      cancelled = true
+      try {
+        player?.destroy()
+      } catch {
+        // ignore
+      }
+      if (ytPlayerRef.current === player) ytPlayerRef.current = null
+      ytPlayingRef.current = false
+      setYtPlaying(false)
+      host.innerHTML = ''
+    }
+    // Il player si ricrea solo al cambio round o dopo "Riprova".
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [retryKey])
+
   function playAudioFromStart() {
+    if (engineRef.current === 'yt') {
+      const player = ytPlayerRef.current
+      if (!player) {
+        failAudio()
+        return
+      }
+      try {
+        player.seekTo(previewStartRef.current, true)
+        player.playVideo()
+      } catch {
+        failAudio()
+      }
+      return
+    }
     const audio = audioRef.current
     if (!audio) {
       failAudio()
@@ -413,12 +627,25 @@ function RoundPlayer({
   useEffect(() => {
     const audio = audioRef.current
     if (audio) audio.volume = Math.min(1, Math.max(0, volume / 100))
+    const player = ytPlayerRef.current
+    if (player) {
+      const nextVolume = Math.min(100, Math.max(0, Math.round(volume)))
+      try {
+        if (nextVolume === 0) player.mute()
+        else {
+          player.unMute()
+          player.setVolume(nextVolume)
+        }
+      } catch {
+        // ignore
+      }
+    }
   }, [volume, engine, retryKey])
 
   // ---------- Avvio, pausa, timer ----------
 
-  const isPlaying = engine === 'audio' && audioPlaying
-  const canStart = engine === 'audio' && audioReady && !playerError
+  const isPlaying = (engine === 'audio' && audioPlaying) || (engine === 'yt' && ytPlaying)
+  const canStart = (engine === 'audio' || engine === 'yt') && audioReady && !playerError
 
   const beginListening = useCallback(() => {
     if (phaseRef.current !== 'ready' || !canStart) return
@@ -434,23 +661,24 @@ function RoundPlayer({
 
   useEffect(() => {
     if (phase !== 'listening' || userPaused || playerError) return
+    const delay = engineRef.current === 'yt' ? 15000 : 8000
     const timer = window.setTimeout(() => {
       if (phaseRef.current !== 'listening' || userPausedRef.current) return
-      const audio = audioRef.current
-      const progressed =
-        (audio?.currentTime ?? previewStartRef.current) - previewStartRef.current > 0.35
+      const progressed = currentPlaybackTime() - previewStartRef.current > 0.35
       if (!progressed) failAudio()
-    }, 8000)
+    }, delay)
     return () => window.clearTimeout(timer)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, failAudio, phase, playerError, retryKey, userPaused])
 
   useEffect(() => {
     if (phase !== 'listening' && phase !== 'guessing') return
     const interval = window.setInterval(() => {
       if (phaseRef.current === 'listening') {
-        const audio = audioRef.current
-        if (audio && audioPlayingRef.current && !userPausedRef.current) {
-          const elapsedMs = Math.max(0, (audio.currentTime - previewStartRef.current) * 1000)
+        const playing =
+          engineRef.current === 'yt' ? ytPlayingRef.current : audioPlayingRef.current
+        if (playing && !userPausedRef.current) {
+          const elapsedMs = Math.max(0, (currentPlaybackTime() - previewStartRef.current) * 1000)
           const next = Math.max(0, listenMsRef.current - elapsedMs)
           listenRemainingRef.current = next
           setListenRemaining(next)
@@ -484,10 +712,22 @@ function RoundPlayer({
       beginListening()
       return
     }
-    if (phaseRef.current !== 'listening' || engineRef.current !== 'audio') return
+    if (
+      phaseRef.current !== 'listening' ||
+      (engineRef.current !== 'audio' && engineRef.current !== 'yt')
+    )
+      return
     if (userPausedRef.current) {
       userPausedRef.current = false
       setUserPaused(false)
+      if (engineRef.current === 'yt') {
+        try {
+          ytPlayerRef.current?.playVideo()
+        } catch {
+          // ignore
+        }
+        return
+      }
       const audio = audioRef.current
       if (audio) {
         const started = audio.play()
@@ -502,11 +742,13 @@ function RoundPlayer({
       }
       return
     }
-    if (audioPlayingRef.current) {
+    const playingNow = engineRef.current === 'yt' ? ytPlayingRef.current : audioPlayingRef.current
+    if (playingNow) {
       userPausedRef.current = true
       setUserPaused(true)
       try {
-        audioRef.current?.pause()
+        if (engineRef.current === 'yt') ytPlayerRef.current?.pauseVideo()
+        else audioRef.current?.pause()
       } catch {
         // ignore
       }
@@ -524,12 +766,19 @@ function RoundPlayer({
     setListenRemaining(listenMsRef.current)
     userPausedRef.current = false
     setUserPaused(false)
-    if (!hasPreview) {
+    ytPlayingRef.current = false
+    setYtPlaying(false)
+    try {
+      ytPlayerRef.current?.pauseVideo()
+    } catch {
+      // ignore
+    }
+    if (!hasPreview && !usesYouTube) {
       changeEngine('error')
       setPlayerError("Questo brano non ha un'anteprima audio.")
       return
     }
-    changeEngine('audio-loading')
+    changeEngine(hasPreview ? 'audio-loading' : 'yt-loading')
     setRetryKey((key) => key + 1)
   }
 
@@ -539,7 +788,11 @@ function RoundPlayer({
       beginListening()
       return
     }
-    if (phaseRef.current !== 'listening' || engineRef.current !== 'audio') return
+    if (
+      phaseRef.current !== 'listening' ||
+      (engineRef.current !== 'audio' && engineRef.current !== 'yt')
+    )
+      return
     listenRemainingRef.current = listenMsRef.current
     setListenRemaining(listenMsRef.current)
     userPausedRef.current = false
@@ -667,6 +920,19 @@ function RoundPlayer({
     <div className="play-grid">
       <section className="stage-card" aria-label="Area di ascolto del quiz">
         <div className="stage-viewport">
+          {usesYouTube ? (
+            <div className="yt-stage">
+              <div ref={ytHostRef} className="yt-host" />
+              <div className="yt-caption">
+                <span className="cover-kicker">
+                  {phase === 'result' ? 'Brano svelato' : coverLive ? 'In ascolto' : 'Video'}
+                </span>
+                <strong className="cover-title">{song.title}</strong>
+                <span className="cover-artist">{song.artist}</span>
+                <span className="cover-theme">{themeName}</span>
+              </div>
+            </div>
+          ) : (
           <div className="cover-stage">
             {song.artwork && (
               <div
@@ -700,6 +966,7 @@ function RoundPlayer({
               ))}
             </div>
           </div>
+          )}
           {hasPreview && (
             <audio
               key={retryKey}
@@ -738,7 +1005,7 @@ function RoundPlayer({
               <h2 className="overlay-title">
                 {canStart
                   ? `Ascolta ${settings.listenSeconds} secondi`
-                  : "Sto preparando l'anteprima audio"}
+                  : "Sto preparando l'audio"}
               </h2>
               <p className="overlay-text">
                 Poi avrai {settings.guessSeconds} secondi per pensare alla strofa successiva,
@@ -756,7 +1023,7 @@ function RoundPlayer({
           {overlayMode === 'loading' && (
             <div className="stage-overlay overlay-loading">
               <span className="spinner spinner--large" />
-              <strong>Sto caricando l'anteprima audio...</strong>
+              <strong>Sto caricando l'audio...</strong>
               <span>Il timer parte quando parte la musica.</span>
             </div>
           )}

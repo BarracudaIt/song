@@ -5532,3 +5532,55 @@ kbd {
   opacity: 0.55;
   cursor: progress;
 }
+
+/* ---------- Player YouTube per la categoria Playlist ---------- */
+.yt-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  background: #000;
+  overflow: hidden;
+}
+
+.yt-host {
+  position: absolute;
+  inset: 0;
+}
+
+.yt-host iframe {
+  width: 100%;
+  height: 100%;
+  border: 0;
+  display: block;
+  pointer-events: none;
+}
+
+.yt-caption {
+  position: absolute;
+  left: 16px;
+  right: 16px;
+  bottom: 14px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  pointer-events: none;
+  color: var(--video-ink);
+  text-shadow: 0 1px 10px rgba(0, 0, 0, 0.85);
+}
+
+.yt-caption .cover-title {
+  max-width: 70%;
+}
+
+.hud-dots--count {
+  align-items: center;
+}
+
+.hud-dot-count {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}

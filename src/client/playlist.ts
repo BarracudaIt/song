@@ -1,12 +1,15 @@
 import {
   buildPlaylistSong,
   normalizeForMatch,
+  parseVideoTitle,
+  parseYouTubeDuration,
   primaryArtist,
-  type AppleTrackMatch,
-  type PlaylistLyrics,
-  type PlaylistTrack,
 } from '../shared/playlist'
 import type { DailySong, GameSettings } from '../shared/types'
+import type { PlaylistLyrics, PlaylistVideo } from '../shared/playlist'
+
+const KEY_STORAGE = 'lyricrush.youtube.key.v1'
+const API_BASE = 'https://www.googleapis.com/youtube/v3'
 
 export type PlaylistSummary = {
   id: string
@@ -16,162 +19,248 @@ export type PlaylistSummary = {
   image?: string
 }
 
-const DEEZER_API = 'https://api.deezer.com'
+export function readYouTubeKey(): string {
+  try {
+    return (window.localStorage.getItem(KEY_STORAGE) ?? '').trim()
+  } catch {
+    return ''
+  }
+}
 
-let jsonpCounter = 0
+export function writeYouTubeKey(key: string): void {
+  try {
+    const value = key.trim()
+    if (value) window.localStorage.setItem(KEY_STORAGE, value)
+    else window.localStorage.removeItem(KEY_STORAGE)
+  } catch {
+    // Private mode: l'app continua a funzionare in memoria.
+  }
+}
 
-type DeezerError = { error?: { type?: unknown; message?: unknown; code?: unknown } }
+async function youtubeGet<T>(
+  path: string,
+  params: Record<string, string>,
+  key: string,
+  signal?: AbortSignal,
+): Promise<T> {
+  const url = new URL(`${API_BASE}/${path}`)
+  for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value)
+  url.searchParams.set('key', key)
+  let response: Response
+  try {
+    response = await fetch(url.toString(), { signal })
+  } catch (error) {
+    if (signal?.aborted) throw error
+    throw new Error('YouTube non è raggiungibile. Controlla la connessione e riprova.')
+  }
+  if (!response.ok) throw await youtubeError(response)
+  return (await response.json()) as T
+}
 
-/**
- * Deezer non permette chiamate fetch dal browser (manca l'header CORS),
- * ma risponde in JSONP: carichiamo la risposta come script con un callback.
- */
-function jsonpGet<T>(path: string, params: Record<string, string>, signal?: AbortSignal): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new DOMException('Aborted', 'AbortError'))
-      return
+async function youtubeError(response: Response): Promise<Error> {
+  let code = response.status
+  let message = ''
+  let reason = ''
+  try {
+    const data = (await response.json()) as {
+      error?: { code?: number; message?: string; errors?: { reason?: string }[] }
     }
-    const url = new URL(`${DEEZER_API}${path}`)
-    for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value)
-    const name = `__lyricRushJsonp${Date.now().toString(36)}${jsonpCounter++}`
-    url.searchParams.set('output', 'jsonp')
-    url.searchParams.set('callback', name)
-
-    const script = document.createElement('script')
-    const scope = window as unknown as Record<string, unknown>
-    let settled = false
-
-    const cleanup = () => {
-      window.clearTimeout(timer)
-      signal?.removeEventListener('abort', onAbort)
-      script.remove()
-      try {
-        delete scope[name]
-      } catch {
-        scope[name] = undefined
-      }
+    const error = data.error
+    if (error) {
+      code = error.code ?? code
+      message = error.message ?? ''
+      reason = error.errors?.[0]?.reason ?? ''
     }
-    const finish = (action: () => void) => {
-      if (settled) return
-      settled = true
-      cleanup()
-      action()
-    }
-    const onAbort = () => finish(() => reject(new DOMException('Aborted', 'AbortError')))
-    const timer = window.setTimeout(
-      () => finish(() => reject(new Error('Deezer non risponde. Controlla la connessione e riprova.'))),
-      9000,
+  } catch {
+    // Corpo non leggibile: resta lo stato HTTP.
+  }
+  const lower = message.toLowerCase()
+  if (reason === 'keyInvalid' || reason === 'keyExpired' || lower.includes('api key not valid')) {
+    return new Error('Chiave API YouTube non valida. Controlla di averla copiata bene.')
+  }
+  if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded' || reason === 'rateLimitExceeded' || lower.includes('quota')) {
+    return new Error(
+      "Quota dell'API YouTube esaurita. La ricerca si azzera ogni giorno; per giocare subito puoi usare un'altra chiave.",
     )
-    signal?.addEventListener('abort', onAbort, { once: true })
-    scope[name] = (data: T) => finish(() => resolve(data))
-    script.onerror = () =>
-      finish(() => reject(new Error('Deezer non è raggiungibile. Controlla la connessione e riprova.')))
-    script.src = url.toString()
-    document.head.appendChild(script)
-  })
+  }
+  if (lower.includes('referrer') || lower.includes('referer')) {
+    return new Error(
+      'La chiave API è bloccata per questo sito. Nelle restrizioni della chiave aggiungi tra i siti web consentiti questo indirizzo.',
+    )
+  }
+  if (reason === 'accessNotConfigured' || lower.includes('has not been used in project') || lower.includes('is disabled')) {
+    return new Error(
+      'L\'API "YouTube Data API v3" non è attiva nel progetto Google Cloud della chiave. Attivala e riprova.',
+    )
+  }
+  if (code === 404) return new Error('Playlist non trovata o non pubblica.')
+  return new Error(
+    `YouTube ha risposto con un errore (HTTP ${code}${message ? `: ${message}` : ''}). Riprova tra poco.`,
+  )
 }
 
-function deezerErrorText(payload: unknown): string {
-  if (!payload || typeof payload !== 'object') return ''
-  const err = (payload as DeezerError).error
-  return err && typeof err === 'object' && typeof err.message === 'string' ? err.message : ''
+type SearchItem = {
+  id?: { playlistId?: unknown }
+  snippet?: {
+    title?: unknown
+    channelTitle?: unknown
+    thumbnails?: { medium?: { url?: unknown }; high?: { url?: unknown } }
+  }
 }
 
-/** Cerca playlist pubbliche su Deezer. Non serve alcun account o chiave. */
-export async function searchDeezerPlaylists(
+/** Cerca playlist pubbliche su YouTube. */
+export async function searchYouTubePlaylists(
+  key: string,
   query: string,
   signal?: AbortSignal,
 ): Promise<PlaylistSummary[]> {
-  const data = await jsonpGet<{ data?: unknown[] } & DeezerError>(
-    '/search/playlist',
-    { q: query, limit: '20' },
+  const data = await youtubeGet<{ items?: SearchItem[] }>(
+    'search',
+    { part: 'snippet', type: 'playlist', q: query, maxResults: '10' },
+    key,
     signal,
   )
-  if (data?.error) {
-    throw new Error('Ricerca Deezer non disponibile in questo momento. Riprova tra poco.')
-  }
-  const playlists: PlaylistSummary[] = []
-  for (const entry of data?.data ?? []) {
-    if (!entry || typeof entry !== 'object') continue
-    const p = entry as {
-      id?: unknown
-      title?: unknown
-      user?: { name?: unknown }
-      nb_tracks?: unknown
-      picture_medium?: unknown
-      picture_big?: unknown
-    }
-    if (typeof p.id !== 'number' && typeof p.id !== 'string') continue
-    if (typeof p.title !== 'string' || !p.title.trim()) continue
+  const items: PlaylistSummary[] = []
+  for (const item of data.items ?? []) {
+    const id = item.id?.playlistId
+    const title = item.snippet?.title
+    if (typeof id !== 'string' || !id || typeof title !== 'string' || !title.trim()) continue
     const image =
-      typeof p.picture_medium === 'string'
-        ? p.picture_medium
-        : typeof p.picture_big === 'string'
-          ? p.picture_big
+      typeof item.snippet?.thumbnails?.medium?.url === 'string'
+        ? item.snippet.thumbnails.medium.url
+        : typeof item.snippet?.thumbnails?.high?.url === 'string'
+          ? item.snippet.thumbnails.high.url
           : undefined
-    playlists.push({
-      id: String(p.id),
-      name: p.title,
-      owner: typeof p.user?.name === 'string' ? p.user.name : 'Deezer',
-      tracks: typeof p.nb_tracks === 'number' ? p.nb_tracks : 0,
+    items.push({
+      id,
+      name: title,
+      owner: typeof item.snippet?.channelTitle === 'string' ? item.snippet.channelTitle : 'YouTube',
+      tracks: 0,
       image,
     })
   }
-  return playlists
+  // Conteggio brani (una sola richiesta per tutte le playlist trovate).
+  if (items.length > 0) {
+    try {
+      const details = await youtubeGet<{
+        items?: { id?: unknown; snippet?: { title?: unknown }; contentDetails?: { itemCount?: unknown } }[]
+      }>(
+        'playlists',
+        { part: 'snippet,contentDetails', id: items.map((item) => item.id).join(',') },
+        key,
+        signal,
+      )
+      const counts = new Map<string, { count: number; title?: string }>()
+      for (const row of details.items ?? []) {
+        if (typeof row.id !== 'string') continue
+        counts.set(row.id, {
+          count: typeof row.contentDetails?.itemCount === 'number' ? row.contentDetails.itemCount : 0,
+          title: typeof row.snippet?.title === 'string' ? row.snippet.title : undefined,
+        })
+      }
+      for (const item of items) {
+        const info = counts.get(item.id)
+        if (info) {
+          item.tracks = info.count
+          if (info.title) item.name = info.title
+        }
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      // Senza conteggio la ricerca funziona lo stesso.
+    }
+  }
+  return items
 }
 
-type RawTrack = {
-  id?: unknown
-  title?: unknown
-  duration?: unknown
-  artist?: { name?: unknown }
-  album?: { cover_medium?: unknown; cover_big?: unknown }
-}
+type RawPlaylistItem = { id: string; title: string; channelTitle: string }
 
-/** Legge i brani di una playlist pubblica Deezer (max 100). */
-export async function getDeezerPlaylistTracks(
+/** Legge tutti i video di una playlist pubblica, pagina per pagina. */
+async function fetchAllPlaylistItems(
+  key: string,
   playlistId: string,
   signal?: AbortSignal,
-): Promise<PlaylistTrack[]> {
-  const data = await jsonpGet<{ data?: unknown[] } & DeezerError>(
-    `/playlist/${encodeURIComponent(playlistId)}/tracks`,
-    { limit: '100' },
-    signal,
-  )
-  if (data?.error) {
-    const detail = deezerErrorText(data)
-    if (/no data/i.test(detail)) return []
-    throw new Error('Deezer non permette di leggere questa playlist. Prova con un\'altra playlist.')
-  }
-  const tracks: PlaylistTrack[] = []
+): Promise<RawPlaylistItem[]> {
+  const items: RawPlaylistItem[] = []
   const seen = new Set<string>()
-  for (const entry of data?.data ?? []) {
-    if (!entry || typeof entry !== 'object') continue
-    const t = entry as RawTrack
-    if (typeof t.id !== 'number' && typeof t.id !== 'string') continue
-    const id = String(t.id)
-    if (typeof t.title !== 'string' || !t.title.trim()) continue
-    if (seen.has(id)) continue
-    const artist =
-      typeof t.artist?.name === 'string' && t.artist.name.trim() ? t.artist.name : ''
-    if (!artist) continue
-    const cover =
-      typeof t.album?.cover_medium === 'string'
-        ? t.album.cover_medium
-        : typeof t.album?.cover_big === 'string'
-          ? t.album.cover_big
-          : undefined
-    seen.add(id)
-    tracks.push({
-      id,
-      title: t.title,
-      artist,
-      durationMs: typeof t.duration === 'number' ? t.duration * 1000 : undefined,
-      cover,
-    })
+  let pageToken: string | undefined
+  for (let page = 0; page < 20; page++) {
+    const params: Record<string, string> = {
+      part: 'snippet,contentDetails',
+      playlistId,
+      maxResults: '50',
+    }
+    if (pageToken) params.pageToken = pageToken
+    const data = await youtubeGet<{
+      items?: {
+        snippet?: {
+          title?: unknown
+          channelTitle?: unknown
+          videoOwnerChannelTitle?: unknown
+          resourceId?: { videoId?: unknown }
+        }
+        contentDetails?: { videoId?: unknown }
+        status?: { privacyStatus?: unknown }
+      }[]
+      nextPageToken?: unknown
+    }>('playlistItems', params, key, signal)
+    for (const row of data.items ?? []) {
+      const snippet = row.snippet
+      const videoId =
+        typeof row.contentDetails?.videoId === 'string'
+          ? row.contentDetails.videoId
+          : typeof snippet?.resourceId?.videoId === 'string'
+            ? snippet.resourceId.videoId
+            : ''
+      const title = typeof snippet?.title === 'string' ? snippet.title.trim() : ''
+      if (!/^[A-Za-z0-9_-]{11}$/.test(videoId) || !title) continue
+      if (/^(deleted video|private video|video unavailable)$/i.test(title)) continue
+      if (seen.has(videoId)) continue
+      seen.add(videoId)
+      const channelTitle =
+        typeof snippet?.videoOwnerChannelTitle === 'string'
+          ? snippet.videoOwnerChannelTitle
+          : typeof snippet?.channelTitle === 'string'
+            ? snippet.channelTitle
+            : ''
+      items.push({ id: videoId, title, channelTitle })
+    }
+    pageToken = typeof data.nextPageToken === 'string' && data.nextPageToken ? data.nextPageToken : undefined
+    if (!pageToken) break
   }
-  return tracks
+  return items
+}
+
+type VideoInfo = { durationSec: number; embeddable: boolean }
+
+/** Durata e possibilità di incorporamento dei video (una richiesta ogni 50 video). */
+async function fetchVideoInfo(
+  key: string,
+  ids: string[],
+  signal?: AbortSignal,
+): Promise<Map<string, VideoInfo>> {
+  const infos = new Map<string, VideoInfo>()
+  for (let offset = 0; offset < ids.length; offset += 50) {
+    const chunk = ids.slice(offset, offset + 50)
+    const data = await youtubeGet<{
+      items?: {
+        id?: unknown
+        contentDetails?: { duration?: unknown }
+        status?: { embeddable?: unknown; privacyStatus?: unknown }
+      }[]
+    }>('videos', { part: 'contentDetails,status', id: chunk.join(',') }, key, signal)
+    for (const row of data.items ?? []) {
+      if (typeof row.id !== 'string') continue
+      const durationSec = parseYouTubeDuration(
+        typeof row.contentDetails?.duration === 'string' ? row.contentDetails.duration : '',
+      )
+      if (!durationSec) continue
+      const privacy = row.status?.privacyStatus
+      const embeddable = row.status?.embeddable !== false && (privacy === undefined || privacy === 'public' || privacy === 'unlisted')
+      infos.set(row.id, { durationSec, embeddable })
+    }
+  }
+  return infos
 }
 
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
@@ -194,68 +283,14 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null
 const VERSION_HINT =
   /\b(remix|live|acoustic|instrumental|karaoke|cover|tribute|sped up|slowed|reverb|nightcore|edit|demo|version|remaster(ed)?)\b/i
 
-async function fetchAppleTrack(
-  artist: string,
-  title: string,
-  durationMs: number | undefined,
-  signal?: AbortSignal,
-): Promise<AppleTrackMatch | null> {
-  const query = `${primaryArtist(artist)} ${title}`
-  const data = await fetchJson<{ results?: unknown[] }>(
-    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=10&media=music`,
-    signal,
-  )
-  if (!data || !Array.isArray(data.results)) return null
-  const targetTitle = normalizeForMatch(title)
-  const targetArtist = normalizeForMatch(primaryArtist(artist))
-  let best: { score: number; match: AppleTrackMatch } | null = null
-  for (const entry of data.results) {
-    if (!entry || typeof entry !== 'object') continue
-    const r = entry as {
-      trackName?: unknown
-      artistName?: unknown
-      previewUrl?: unknown
-      artworkUrl100?: unknown
-      trackTimeMillis?: unknown
-    }
-    if (typeof r.previewUrl !== 'string' || !/^https?:\/\//i.test(r.previewUrl)) continue
-    if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
-    const name = normalizeForMatch(r.trackName)
-    const by = normalizeForMatch(r.artistName)
-    let score = 0
-    if (name === targetTitle) score += 50
-    else if (name.includes(targetTitle) || targetTitle.includes(name)) score += 20
-    else continue
-    if (by.includes(targetArtist) || targetArtist.includes(by)) score += 25
-    else continue
-    if (r.trackName !== title && VERSION_HINT.test(r.trackName)) score -= 20
-    if (typeof r.trackTimeMillis === 'number' && durationMs && durationMs > 0) {
-      const diff = Math.abs(r.trackTimeMillis - durationMs) / 1000
-      if (diff <= 4) score += 10
-      else if (diff > 25) score -= 10
-    }
-    if (!best || score > best.score) {
-      const artwork =
-        typeof r.artworkUrl100 === 'string'
-          ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.')
-          : undefined
-      best = {
-        score,
-        match: {
-          previewUrl: r.previewUrl,
-          artwork,
-          trackTimeMillis: typeof r.trackTimeMillis === 'number' ? r.trackTimeMillis : undefined,
-        },
-      }
-    }
-  }
-  return best?.match ?? null
-}
-
+/**
+ * Cerca il testo sincronizzato su LRCLIB. Accetta solo testi con tempi e con una
+ * durata vicina a quella del video, così i tempi restano allineati all'audio.
+ */
 async function fetchLyrics(
   artist: string,
   title: string,
-  durationMs: number | undefined,
+  durationSec: number,
   signal?: AbortSignal,
 ): Promise<PlaylistLyrics | null> {
   const params = new URLSearchParams({ track_name: title, artist_name: primaryArtist(artist) })
@@ -271,6 +306,7 @@ async function fetchLyrics(
       artistName?: unknown
       syncedLyrics?: unknown
       plainLyrics?: unknown
+      lyricsfile?: unknown
       instrumental?: unknown
       duration?: unknown
     }
@@ -278,7 +314,9 @@ async function fetchLyrics(
     if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
     const synced = typeof r.syncedLyrics === 'string' && r.syncedLyrics.trim() ? r.syncedLyrics : null
     const plain = typeof r.plainLyrics === 'string' && r.plainLyrics.trim() ? r.plainLyrics : null
-    if (!synced && !plain) continue
+    const lyricsfile = typeof r.lyricsfile === 'string' && r.lyricsfile.trim() ? r.lyricsfile : null
+    if (!synced && !lyricsfile) continue
+    if (typeof r.duration !== 'number' || Math.abs(r.duration - durationSec) > 6) continue
     const name = normalizeForMatch(r.trackName)
     const by = normalizeForMatch(r.artistName)
     let score = 0
@@ -287,48 +325,81 @@ async function fetchLyrics(
     else continue
     if (by.includes(targetArtist) || targetArtist.includes(by)) score += 20
     else continue
-    if (synced) score += 10
-    if (typeof r.duration === 'number' && durationMs) {
-      const diff = Math.abs(r.duration - durationMs / 1000)
-      if (diff <= 5) score += 10
-      else if (diff > 25) score -= 10
+    score += Math.max(0, 12 - Math.abs(r.duration - durationSec))
+    if (lyricsfile) score += 5
+    if (VERSION_HINT.test(r.trackName) && !VERSION_HINT.test(title)) score -= 10
+    if (!best || score > best.score) {
+      best = { score, lyrics: { syncedLyrics: synced, lyricsfile, plainLyrics: plain } }
     }
-    if (!best || score > best.score) best = { score, lyrics: { syncedLyrics: synced, plainLyrics: plain } }
   }
   return best?.lyrics ?? null
 }
 
+const CONCURRENCY = 5
+
 /**
- * Prepara i round per una playlist: legge i brani da Deezer e, per ognuno,
- * cerca l'anteprima Apple e il testo su LRCLIB. Restituisce solo i brani giocabili.
+ * Prepara i round per tutti i brani giocabili di una playlist YouTube:
+ * legge l'intera playlist, scarta i video non incorporabili o senza testo
+ * sincronizzato, e restituisce le canzoni nell'ordine della playlist.
  */
 export async function loadPlaylistSongs(params: {
+  key: string
   playlistId: string
   playlistName: string
-  count: number
   settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
+  listenSeconds: number
   signal?: AbortSignal
-  onProgress?: (found: number, wanted: number) => void
+  onProgress?: (found: number, total: number, processed?: number) => void
 }): Promise<DailySong[]> {
-  const { playlistId, playlistName, count, settings, signal, onProgress } = params
-  const wanted = Math.max(1, Math.min(10, Math.round(count)))
-  onProgress?.(0, wanted)
-  const tracks = await getDeezerPlaylistTracks(playlistId, signal)
-  if (tracks.length === 0) return []
-  const candidates = tracks.slice(0, Math.min(tracks.length, wanted * 5 + 5))
-  const songs: DailySong[] = []
-  for (const track of candidates) {
-    if (signal?.aborted || songs.length >= wanted) break
-    const [apple, lyrics] = await Promise.all([
-      fetchAppleTrack(track.artist, track.title, track.durationMs, signal),
-      fetchLyrics(track.artist, track.title, track.durationMs, signal),
-    ])
-    if (signal?.aborted) break
-    if (!apple || !lyrics) continue
-    const song = buildPlaylistSong({ track, apple, lyrics, playlistId, playlistName, settings })
-    if (!song || songs.some((item) => item.id === song.id)) continue
-    songs.push(song)
-    onProgress?.(songs.length, wanted)
+  const { key, playlistId, playlistName, settings, listenSeconds, signal, onProgress } = params
+  onProgress?.(0, 0)
+  const items = await fetchAllPlaylistItems(key, playlistId, signal)
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  if (items.length === 0) return []
+  const infos = await fetchVideoInfo(key, items.map((item) => item.id), signal)
+  const candidates = items
+    .map((item) => ({ item, info: infos.get(item.id) }))
+    .filter((entry): entry is { item: RawPlaylistItem; info: VideoInfo } =>
+      Boolean(entry.info && entry.info.embeddable && entry.info.durationSec >= 45),
+    )
+  const total = candidates.length
+  onProgress?.(0, total)
+  if (total === 0) return []
+  const results: (DailySong | null)[] = new Array(total).fill(null)
+  let next = 0
+  let found = 0
+  let processed = 0
+  const worker = async () => {
+    while (!signal?.aborted) {
+      const index = next++
+      if (index >= total) return
+      const { item, info } = candidates[index]!
+      try {
+        const { artist, title } = parseVideoTitle(item.title, item.channelTitle)
+        if (artist && title) {
+          const lyrics = await fetchLyrics(artist, title, info.durationSec, signal)
+          if (lyrics && !signal?.aborted) {
+            const video: PlaylistVideo = {
+              id: item.id,
+              title,
+              artist,
+              durationSec: info.durationSec,
+            }
+            const song = buildPlaylistSong({ video, lyrics, playlistId, playlistName, settings, listenSeconds })
+            if (song) {
+              results[index] = song
+              found++
+            }
+          }
+        }
+      } catch {
+        // Brano non utilizzabile: si passa al successivo.
+      }
+      processed++
+      if (!signal?.aborted) onProgress?.(found, total, processed)
+    }
   }
-  return songs
+  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, () => worker()))
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  return results.filter((song): song is DailySong => song !== null)
 }
