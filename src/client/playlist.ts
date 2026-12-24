@@ -437,7 +437,10 @@ async function getTranscriber(): Promise<any> {
   if (!transcriberPromise) {
     transcriberPromise = (async () => {
       const { pipeline } = await import('@huggingface/transformers')
-      return pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {})
+      // La revisione "output_attentions" serve per avere i tempi parola per parola.
+      return pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
+        revision: 'output_attentions',
+      })
     })()
   }
   return transcriberPromise
@@ -530,7 +533,8 @@ export async function transcribePreview(
       out.push({ start: line.start, end: line.end, text, wordTimes: line.wordTimes })
     }
     return out.length >= 2 ? out : null
-  } catch {
+  } catch (error) {
+    console.warn('Whisper non ha prodotto una trascrizione utilizzabile:', error)
     return null
   }
 }

@@ -1175,7 +1175,7 @@ function RoundPlayer({
               <p className="lyric-line lyric-line--ghost">
                 {syncedListen
                   ? "Il testo della canzone comparirà qui appena parte l'ascolto."
-                  : 'In questo brano il testo compare alla fine dei secondi di ascolto.'}
+                  : 'Il testo del brano comparirà qui durante l\'ascolto.'}
               </p>
             </>
           )}
@@ -1209,10 +1209,7 @@ function RoundPlayer({
                   })}
                 </p>
               ) : (
-                <p className="lyric-line lyric-line--ghost">
-                  Il testo di questo brano non è sincronizzato con l'anteprima: lo vedrai alla fine
-                  dell'ascolto.
-                </p>
+                <p className="lyric-line lyric-line--listen">{song.lyric}</p>
               )}
             </>
           )}
@@ -1258,7 +1255,7 @@ function RoundPlayer({
                 <strong>Ascolta {settings.listenSeconds} secondi</strong>:{' '}
                 {syncedListen
                   ? 'vedi la copertina con artista e titolo, e nel testo le parole si accendono una alla volta, sincronizzate con la voce.'
-                  : "vedi la copertina con artista e titolo. Il testo della strofa compare alla fine dell'ascolto."}
+                  : "vedi la copertina con artista e titolo. Il testo compare durante l'ascolto."}
               </p>
             </div>
             <div className="mini-step">
