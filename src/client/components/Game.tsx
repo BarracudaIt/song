@@ -9,7 +9,6 @@ import {
 import {
   calculateScore,
   getRoundThemeName,
-  splitLastWord,
   splitLyric,
 } from '../../shared/game'
 import type {
@@ -563,7 +562,6 @@ function RoundPlayer({
             : 'loading'
         : 'none'
 
-  const heard = useMemo(() => splitLastWord(song.lyric), [song.lyric])
   const guess = useMemo(() => splitLyric(song.guessLyric), [song.guessLyric])
   const lyricTiming = useMemo(() => {
     const parts: { text: string; word: number | null }[] = []
@@ -583,6 +581,7 @@ function RoundPlayer({
       timings: timings && timings.length === word ? timings : null,
     }
   }, [song.lyric, song.lyricTimings])
+  const syncedListen = lyricTiming.timings !== null
   const elapsedSeconds = Math.min(listenMs, listenMs - listenRemaining) / 1000
   let activeWord = -1
   if (lyricTiming.timings && phase === 'listening') {
@@ -907,18 +906,18 @@ function RoundPlayer({
             <>
               <span className="lyric-label">Testo in ascolto</span>
               <p className="lyric-line lyric-line--ghost">
-                Il testo della canzone comparirà qui appena parte l'ascolto.
+                {syncedListen
+                  ? "Il testo della canzone comparirà qui appena parte l'ascolto."
+                  : 'In questo brano il testo compare alla fine dei secondi di ascolto.'}
               </p>
             </>
           )}
           {phase === 'listening' && (
             <>
               <span className="lyric-label">
-                {lyricTiming.timings
-                  ? 'Testo in ascolto · sincronizzato con la musica'
-                  : 'Testo in ascolto · ultima parola sentita'}
+                {syncedListen ? 'Testo in ascolto · sincronizzato con la musica' : 'Ascolta il brano'}
               </span>
-              {lyricTiming.timings ? (
+              {syncedListen ? (
                 <p className="lyric-line lyric-line--listen" ref={lyricBoxRef}>
                   {lyricTiming.parts.map((part, index) => {
                     if (part.word === null) return <span key={index}>{part.text}</span>
@@ -943,10 +942,9 @@ function RoundPlayer({
                   })}
                 </p>
               ) : (
-                <p className="lyric-line lyric-line--listen">
-                  {heard.before}
-                  {heard.word && <mark className="lyric-last">{heard.word}</mark>}
-                  {heard.after}
+                <p className="lyric-line lyric-line--ghost">
+                  Il testo di questo brano non è sincronizzato con l'anteprima: lo vedrai alla fine
+                  dell'ascolto.
                 </p>
               )}
             </>
@@ -990,9 +988,10 @@ function RoundPlayer({
             <div className="mini-step">
               <span>1</span>
               <p>
-                <strong>Ascolta {settings.listenSeconds} secondi</strong>: vedi la copertina
-                con artista e titolo, e nel testo le parole si accendono una alla volta,
-                sincronizzate con la voce.
+                <strong>Ascolta {settings.listenSeconds} secondi</strong>:{' '}
+                {syncedListen
+                  ? 'vedi la copertina con artista e titolo, e nel testo le parole si accendono una alla volta, sincronizzate con la voce.'
+                  : "vedi la copertina con artista e titolo. Il testo della strofa compare alla fine dell'ascolto."}
               </p>
             </div>
             <div className="mini-step">
@@ -1019,7 +1018,9 @@ function RoundPlayer({
             <p>
               {userPaused
                 ? "Riprendi l'ascolto: il tempo riparte da dove lo hai fermato."
-                : 'Segui il testo: le parole si accendono una alla volta, sincronizzate con la voce. Alla fine dei secondi si apre la strofa successiva.'}
+                : syncedListen
+                  ? 'Segui il testo: le parole si accendono una alla volta, sincronizzate con la voce. Alla fine dei secondi si apre la strofa successiva.'
+                  : 'Ascolta il brano: alla fine dei secondi compare il testo con la strofa da completare.'}
             </p>
             {streakBefore > 0 && (
               <span className="streak-note">
