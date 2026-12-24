@@ -19,9 +19,25 @@ export type PlaylistSummary = {
   image?: string
 }
 
+/**
+ * Ripulisce la chiave incollata: toglie spazi, a capo, caratteri invisibili e apici.
+ * Una chiave copiata male (solo spazi) farebbe partire la richiesta senza chiave.
+ */
+export function sanitizeYouTubeKey(value: string): string {
+  return value
+    .replace(/[\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/\s+/g, '')
+    .replace(/^["']+|["']+$/g, '')
+}
+
+/** Una chiave di Google Cloud inizia con "AIza". Le chiavi di AI Studio iniziano con "AQ.". */
+export function looksLikeGoogleApiKey(key: string): boolean {
+  return /^AIza[0-9A-Za-z_-]{30,}$/.test(key)
+}
+
 export function readYouTubeKey(): string {
   try {
-    return (window.localStorage.getItem(KEY_STORAGE) ?? '').trim()
+    return sanitizeYouTubeKey(window.localStorage.getItem(KEY_STORAGE) ?? '')
   } catch {
     return ''
   }
@@ -29,7 +45,7 @@ export function readYouTubeKey(): string {
 
 export function writeYouTubeKey(key: string): void {
   try {
-    const value = key.trim()
+    const value = sanitizeYouTubeKey(key)
     if (value) window.localStorage.setItem(KEY_STORAGE, value)
     else window.localStorage.removeItem(KEY_STORAGE)
   } catch {
@@ -48,7 +64,9 @@ async function youtubeGet<T>(
   url.searchParams.set('key', key)
   let response: Response
   try {
-    response = await fetch(url.toString(), { signal })
+    // La chiave viaggia sia nel parametro key sia nell'intestazione: se un filtro
+    // del browser toglie il parametro, Google legge comunque l'intestazione.
+    response = await fetch(url.toString(), { signal, headers: { 'x-goog-api-key': key } })
   } catch (error) {
     if (signal?.aborted) throw error
     throw new Error('YouTube non è raggiungibile. Controlla la connessione e riprova.')
@@ -61,41 +79,105 @@ async function youtubeError(response: Response): Promise<Error> {
   let code = response.status
   let message = ''
   let reason = ''
+  const detailReasons: string[] = []
   try {
     const data = (await response.json()) as {
-      error?: { code?: number; message?: string; errors?: { reason?: string }[] }
+      error?: {
+        code?: number
+        message?: string
+        status?: string
+        errors?: { reason?: string }[]
+        details?: { reason?: string }[]
+      }
     }
     const error = data.error
     if (error) {
       code = error.code ?? code
       message = error.message ?? ''
       reason = error.errors?.[0]?.reason ?? ''
+      for (const detail of error.details ?? []) {
+        if (typeof detail.reason === 'string') detailReasons.push(detail.reason)
+      }
     }
   } catch {
     // Corpo non leggibile: resta lo stato HTTP.
   }
   const lower = message.toLowerCase()
-  if (reason === 'keyInvalid' || reason === 'keyExpired' || lower.includes('api key not valid')) {
-    return new Error('Chiave API YouTube non valida. Controlla di averla copiata bene.')
+  const hasDetail = (name: string) => detailReasons.includes(name)
+  if (
+    reason === 'keyInvalid' ||
+    reason === 'keyExpired' ||
+    hasDetail('API_KEY_INVALID') ||
+    lower.includes('api key not valid')
+  ) {
+    return new Error('Chiave API YouTube non valida. Copiala di nuovo da Google Cloud e incollala qui.')
   }
-  if (reason === 'quotaExceeded' || reason === 'dailyLimitExceeded' || reason === 'rateLimitExceeded' || lower.includes('quota')) {
+  if (
+    reason === 'quotaExceeded' ||
+    reason === 'dailyLimitExceeded' ||
+    reason === 'rateLimitExceeded' ||
+    lower.includes('quota')
+  ) {
     return new Error(
       "Quota dell'API YouTube esaurita. La ricerca si azzera ogni giorno; per giocare subito puoi usare un'altra chiave.",
     )
   }
-  if (lower.includes('referrer') || lower.includes('referer')) {
+  if (
+    hasDetail('API_KEY_HTTP_REFERRER_BLOCKED') ||
+    lower.includes('referrer') ||
+    lower.includes('referer')
+  ) {
+    const origin = typeof window !== 'undefined' ? window.location.origin : 'https://...'
     return new Error(
-      'La chiave API è bloccata per questo sito. Nelle restrizioni della chiave aggiungi tra i siti web consentiti questo indirizzo.',
+      `La chiave API è bloccata per questo sito. In Google Cloud, nelle restrizioni della chiave, aggiungi tra i siti web consentiti ${origin}/* e riprova.`,
     )
   }
-  if (reason === 'accessNotConfigured' || lower.includes('has not been used in project') || lower.includes('is disabled')) {
+  if (hasDetail('API_KEY_IP_ADDRESS_BLOCKED')) {
+    return new Error(
+      'La chiave API è limitata a indirizzi IP e non funziona da un sito web. In Google Cloud togli la restrizione sugli indirizzi IP (oppure crea una nuova chiave senza restrizioni di IP).',
+    )
+  }
+  if (hasDetail('API_KEY_SERVICE_BLOCKED')) {
+    return new Error(
+      "La chiave API è limitata ad altre API. In Google Cloud, nelle restrizioni della chiave, seleziona anche 'YouTube Data API v3' e riprova.",
+    )
+  }
+  if (
+    reason === 'accessNotConfigured' ||
+    hasDetail('SERVICE_DISABLED') ||
+    lower.includes('has not been used in project') ||
+    lower.includes('is disabled')
+  ) {
     return new Error(
       'L\'API "YouTube Data API v3" non è attiva nel progetto Google Cloud della chiave. Attivala e riprova.',
+    )
+  }
+  if (code === 403 && hasDetail('ACCESS_DENIED')) {
+    return new Error(
+      'Google non ha ricevuto la chiave API. Copia di nuovo la chiave da Google Cloud Console (inizia con AIza...), incollala nel campo e premi Salva chiave.',
+    )
+  }
+  if (code === 401) {
+    return new Error(
+      'Google non accetta questa chiave per YouTube Data API v3. Usa la chiave creata in Google Cloud Console (inizia con AIza...).',
     )
   }
   if (code === 404) return new Error('Playlist non trovata o non pubblica.')
   return new Error(
     `YouTube ha risposto con un errore (HTTP ${code}${message ? `: ${message}` : ''}). Riprova tra poco.`,
+  )
+}
+
+/**
+ * Verifica subito la chiave con una chiamata di 1 unità (video noto e pubblico).
+ * Se la chiave non va, lancia un errore con il motivo in italiano.
+ */
+export async function verifyYouTubeKey(key: string, signal?: AbortSignal): Promise<void> {
+  await youtubeGet<{ items?: unknown[] }>(
+    'videos',
+    { part: 'contentDetails', id: 'dQw4w9WgXcQ' },
+    key,
+    signal,
   )
 }
 

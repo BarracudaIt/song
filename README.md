@@ -58,8 +58,10 @@ La sezione **Playlist** della home cerca playlist pubbliche con la **YouTube Dat
 
 1. Apri [console.cloud.google.com](https://console.cloud.google.com/) e crea un progetto.
 2. In **API e servizi → Libreria** attiva **YouTube Data API v3**.
-3. In **API e servizi → Credenziali** crea una chiave API. Consigliato: limitala a YouTube Data API v3 e aggiungi tra i siti web consentiti l'indirizzo del sito.
-4. Incolla la chiave nella sezione Playlist.
+3. In **API e servizi → Credenziali** crea una chiave API. Deve iniziare con `AIza...`: non usare una chiave di Google AI Studio (inizia con `AQ.`). Consigliato: limitala a YouTube Data API v3 e aggiungi tra i siti web consentiti l'indirizzo del sito.
+4. Incolla la chiave nella sezione Playlist. Il sito la salva solo nel browser e la verifica subito con Google (1 chiamata); se qualcosa non va mostra il motivo in italiano (chiave non valida, restrizione sul sito, API non attiva, quota esaurita).
+
+La chiave viene ripulita da spazi, a capo e caratteri invisibili, e viaggia sia nel parametro `key` sia nell'intestazione `x-goog-api-key`. Se Google risponde 403 `ACCESS_DENIED` ("Permission denied on the service") la richiesta è arrivata senza chiave o con una chiave non riconosciuta: il sito chiede di copiarla di nuovo da Google Cloud Console.
 
 La barra di ricerca mostra nome, proprietario e numero di brani delle playlist trovate. Scegliendo una playlist, il gioco legge **tutti** i video della playlist (pagina per pagina), scarta i video non incorporabili e i brani senza testo sincronizzato, e prepara un round per ogni brano giocabile nell'ordine della playlist. I testi vengono da LRCLIB (LRC o lyricsfile con tempi parola per parola) e vengono accettati solo se la durata del testo è vicina a quella del video (±6 secondi).
 

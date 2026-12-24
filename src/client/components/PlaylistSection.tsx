@@ -2,8 +2,11 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import type { DailySong, SiteConfig } from '../../shared/types'
 import {
   loadPlaylistSongs,
+  looksLikeGoogleApiKey,
   readYouTubeKey,
+  sanitizeYouTubeKey,
   searchYouTubePlaylists,
+  verifyYouTubeKey,
   writeYouTubeKey,
   type PlaylistSummary,
 } from '../playlist'
@@ -36,10 +39,15 @@ export function PlaylistSection({
     processed: number
   } | null>(null)
   const [playError, setPlayError] = useState<string | null>(null)
+  const [verifying, setVerifying] = useState(false)
   const abortRef = useRef<AbortController | null>(null)
+  const verifyRef = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    return () => abortRef.current?.abort()
+    return () => {
+      abortRef.current?.abort()
+      verifyRef.current?.abort()
+    }
   }, [])
 
   // Ricerca playlist con attesa breve mentre si scrive.
@@ -76,17 +84,45 @@ export function PlaylistSection({
     }
   }, [apiKey, searchQuery, showSetup])
 
-  function handleSaveKey(event: FormEvent) {
+  async function handleSaveKey(event: FormEvent) {
     event.preventDefault()
-    const next = keyDraft.trim()
+    if (verifying) return
+    const next = sanitizeYouTubeKey(keyDraft)
     if (!next) {
       setSearchError('Inserisci la chiave API YouTube.')
       return
     }
-    writeYouTubeKey(next)
-    setApiKey(next)
-    setShowSetup(false)
+    if (next.startsWith('AQ.')) {
+      setSearchError(
+        'Questa è una chiave di Google AI Studio (inizia con AQ.). Non funziona con YouTube Data API v3: crea una chiave in Google Cloud Console, inizia con AIza...',
+      )
+      return
+    }
+    if (!looksLikeGoogleApiKey(next)) {
+      setSearchError(
+        'Questa non sembra una chiave API di Google Cloud: deve iniziare con AIza... Copiala di nuovo da API e servizi → Credenziali.',
+      )
+      return
+    }
+    verifyRef.current?.abort()
+    const controller = new AbortController()
+    verifyRef.current = controller
+    setVerifying(true)
     setSearchError(null)
+    try {
+      await verifyYouTubeKey(next, controller.signal)
+      if (controller.signal.aborted) return
+      writeYouTubeKey(next)
+      setApiKey(next)
+      setKeyDraft(next)
+      setShowSetup(false)
+      setSearchError(null)
+    } catch (caught) {
+      if (controller.signal.aborted) return
+      setSearchError(errorMessage(caught))
+    } finally {
+      if (!controller.signal.aborted) setVerifying(false)
+    }
   }
 
   async function handlePlay(playlist: PlaylistSummary) {
@@ -166,13 +202,13 @@ export function PlaylistSection({
                 In <strong>API e servizi → Libreria</strong> attiva <strong>YouTube Data API v3</strong>.
               </li>
               <li>
-                In <strong>API e servizi → Credenziali</strong> crea una <strong>chiave API</strong>.
+                In <strong>API e servizi → Credenziali</strong> crea una <strong>chiave API</strong>: inizia con <code>AIza...</code>. Non usare una chiave di Google AI Studio (inizia con <code>AQ.</code>).
                 Consigliato: limita la chiave a YouTube Data API v3 e aggiungi tra i siti web
                 consentiti <code>{`${window.location.origin}/*`}</code>.
               </li>
               <li>
-                Copia la chiave e incollala qui sotto. La quota gratuita basta per circa 100
-                ricerche al giorno.
+                Copia la chiave e incollala qui sotto. La salvo solo in questo browser e la
+                verifico subito con Google.
               </li>
             </ol>
             <form className="playlist-setup-form" onSubmit={handleSaveKey}>
@@ -184,18 +220,22 @@ export function PlaylistSection({
                 type="text"
                 value={keyDraft}
                 onChange={(event) => setKeyDraft(event.target.value)}
-                placeholder="Chiave API YouTube"
+                placeholder="Chiave API YouTube (AIza...)"
                 autoComplete="off"
                 spellCheck={false}
+                disabled={verifying}
               />
-              <button type="submit" className="btn btn-primary">
-                Salva chiave
+              <button type="submit" className="btn btn-primary" disabled={verifying}>
+                {verifying ? 'Verifico...' : 'Salva chiave'}
               </button>
               {apiKey && (
                 <button
                   type="button"
                   className="btn btn-outline"
+                  disabled={verifying}
                   onClick={() => {
+                    verifyRef.current?.abort()
+                    setVerifying(false)
                     setKeyDraft(apiKey)
                     setShowSetup(false)
                     setSearchError(null)
