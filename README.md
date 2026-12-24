@@ -1,71 +1,138 @@
-# Web app
+# Lyric Rush — Indovina la lyrics
 
-A small app with accounts and saved data, ready to become your own product.
-The example workspace lets each user create, edit and delete private notes.
+Sito statico (Vite + React 19 + TypeScript) pronto per GitHub Pages: un quiz musicale in cui ascolti 10 secondi di un'anteprima audio ufficiale seguendo il testo continuo della canzone, con la copertina dell'album, artista e titolo al posto del video. Poi hai 10 secondi per pensare alla strofa successiva, mostrata con tutte le parole nascoste (un trattino per ogni lettera). Allo scadere del tempo il testo si svela e dichiari con due bottoni se la risposta è giusta o sbagliata.
 
-## Start and check
+## Cosa include
+
+- **8 temi**: Hit Inglesi, Hit Italiane, Hit Italiane Anni 80, Italia Dance 2000, Italia Anni 90, Rock Anni 80–2000, Pop Anni 80–2000 e Hip Hop & Rap Anni 80–2000, con 83 brani verificati (titolo, artista, anteprima audio di 30 secondi, copertina, secondo di partenza, testo continuo sentito durante l'ascolto, strofa successiva con `___` e risposta; il link YouTube resta come riferimento).
+- **Ricerca nel catalogo**: nella home una barra di ricerca filtra i brani per titolo, artista o tema; un clic su un risultato avvia subito una sfida veloce da un brano.
+- **Categoria Playlist (Spotify)**: una barra di ricerca dedicata cerca playlist pubbliche su Spotify; scegliendo un risultato il gioco prepara i round con le canzoni della playlist (testo da LRCLIB, anteprima e copertina da Apple iTunes). Serve un Client ID Spotify gratuito, salvato solo nel browser.
+- **Sfida veloce** (5 canzoni a caso, tema singolo o mix) con una bustina salvata nel browser: i brani non si ripetono finché non finisce il catalogo del tema. **Daily Challenge** da 10 canzoni, bilanciata tra i temi e uguale per tutti.
+- **Archivio delle daily**: ogni giorno la sfida viene salvata come fotografia completa dei brani. Le sfide passate restano giocabili e resistono a modifiche o eliminazioni del catalogo.
+- **Punteggio**: punti base + bonus serie per risposte consecutive. Il bonus velocità non si applica più: il testo si svela dopo i secondi di pensiero. Record salvati nel browser.
+- **Testo in ascolto continuo**: durante i secondi di ascolto il testo scorre per intero, senza buchi; le parole si accendono una alla volta, sincronizzate con la voce, e l'ultima parola sentita resta evidenziata. Alla fine dell'ascolto compare la strofa successiva con tutte le parole nascoste (un trattino per ogni lettera), senza campo di testo. L'utente ha i secondi di pensiero per ricordare la frase; allo scadere del tempo il testo si svela per intero e solo dopo sceglie con i bottoni Giusta o Sbagliata. Il risultato evidenzia la risposta.
+- **Anteprima audio con copertina**: l'audio è l'anteprima ufficiale di 30 secondi del brano (`previewUrl`), con i tempi allineati al parlato; al posto del video l'area del palco mostra la copertina dell'album, artista, titolo e tema, con un equalizzatore animato e controlli personalizzati di play/pausa, volume e tasto Riascolta (riparte dall'inizio del brano e azzera il timer di ascolto). Il timer di ascolto segue la riproduzione reale. Overlay per pronto, pausa, caricamento ed errore; se l'anteprima non è riproducibile il round offre Riprova o Salta brano.
+- **Pannello Admin** (`admin` / `admin`) per modificare ogni impostazione: testi, tempi, punteggi, daily e archivio, tutti i 17 colori del sito con anteprima dal vivo, connessione GitHub e backup/importazione. Le sezioni Temi e Brani sono in sola lettura (elenco, ricerca e filtro).
+- **Salvataggio su GitHub**: lettura e scrittura di `public/data/site.json` tramite API Contents con token personale.
+
+## Avvio in locale
 
 ```sh
 bun install
 bun run dev
-bun test
-bun run typecheck
-bun run build
 ```
 
-Open the URL printed by Vite. The server binds to `0.0.0.0` for Cloud previews
-and runs the Worker with a local D1 database. With no auth configuration on a
-loopback origin, one clearly labelled local preview identity is used. This
-fallback never applies on a hosted origin or to incomplete sign-in config.
+Il sito risponde su `http://localhost:3001` (Vite ascolta su `0.0.0.0`). Il file `public/data/site.json` viene servito come `/data/site.json` ed è la configurazione pubblicata.
 
-## Make it yours
+```sh
+bun run typecheck   # controllo TypeScript
+bun test            # test di logica, daily e API GitHub (fetch simulato)
+bun run build       # build statica in dist/
+bun run preview     # anteprima della build
+```
 
-- `src/client/main.tsx` — the React interface and interactions.
-- `src/client/style.css` — colors, typography and spacing.
-- `src/worker/app.ts` — the private API and authorization.
-- `src/worker/auth.ts` — Sign in with Freebuff and local preview identity.
-- `src/worker/db.ts` — the D1 schema and row mapping.
-- `src/shared/types.ts` — API types shared by browser and server.
+## Pannello Admin
 
-Notes are capped at 1000 characters; the workspace lists the newest 100. All
-queries bind parameters and scope ownership by the authenticated user's `sub`.
-Build on this example instead of introducing another database or auth service.
-Add pagination when your product needs longer lists. Schema initialization is
-idempotent; append migrations deliberately as the app grows.
+Apri **Admin** dall'header (o dal footer) e accedi con:
 
-## Publish with Freebuff
+- utente: `admin`
+- password: `admin`
 
-When the user requests publishing, use the Publish button, or Sites tools:
+Sezioni disponibili:
 
-1. Create/inspect the site and target preview first.
-2. Enable Sign in with Freebuff using `sites_enable_auth`. For local login
-   testing, supply the dev server's loopback origin and use only the returned
-   development configuration locally. Never invent or reuse a client ID.
-3. Provision Sites database storage as `DB` using `sites_add_storage`.
-4. Build and deploy with `sites_deploy` and `deploy.json`. Sites injects the
-   reserved `FREEBUFF_CLIENT_ID`, `FREEBUFF_ISSUER` and `APP_ORIGIN` bindings.
-   No application secret or separate cloud account is needed.
+1. **Generali** — nome sito, tagline, secondi di ascolto/risposta, round veloci, canzoni della daily, range caratteri risposta (3–10), punti base, bonus velocità, bonus serie, volume predefinito.
+2. **Temi** — elenco in sola lettura: emoji, nome, descrizione, numero di brani e stato attivo/spento.
+3. **Brani** — catalogo in sola lettura: ricerca, filtro per tema e scheda di ogni brano con testo, strofa da indovinare, risposta, anteprima audio e inizio.
+4. **Daily** — genera e archivia una daily per una data, rigenera una data esistente (le altre restano), consulta l'archivio con i brani di ogni giorno.
+5. **Colori** — tutti i colori del sito derivano da 17 token CSS (`:root`): sfondi, superfici, bordi, testi, primario, secondario, accento, stati, video, focus. Puoi cambiarli con selettore o codice esadecimale, applicare 4 palette pronte (Neon notte, Tramonto, Ghiaccio, Carta chiara) e vedere l'anteprima in tempo reale.
+6. **GitHub & Token** — connessione al repository, verifica del token, caricamento da GitHub, rimozione del token, esportazione/importazione di `site.json`.
 
-Read `node_modules/@freebuff/auth/AGENTS.md` before changing sign-in. The SDK
-wraps requests before API/static fallbacks and forwards refreshed session
-cookies. Never derive the canonical origin from a request Host. Private routes
-authenticate every request, key records by `sub`, reject foreign-origin
-mutations and return private/no-store responses. Missing setup is an error,
-never anonymous access to hosted data.
+Il pulsante **Salva modifiche**:
 
-For uploaded files, add Sites' `FILES` storage when needed; this starter has
-no file feature and does not provision a bucket. For live collaboration, use
-Sites' managed realtime tools instead of adding a separate backend. For SSR
-requirements, adapt the same project with Sites' supported Next/OpenNext path
-rather than asking the user to select another template.
+- se la connessione GitHub è completa, crea un commit su `public/data/site.json`;
+- altrimenti salva solo nel `localStorage` di quel browser e mostra un avviso.
 
-## Verify before publishing
+## Categoria Playlist (Spotify)
 
-`bun test` uses a real local D1 database through Miniflare to verify CRUD,
-two-user isolation, signed-out refusals, origin checks and validation. Test
-identities are injected into the app factory only; the shipped Worker always
-uses the SDK. Also test the built Worker in workerd with its assets/bindings.
-After provisioning, verify actual Freebuff sign-in, callback, refresh and
-sign-out in a browser, plus two real accounts' isolation. Unit identities and
-a successful redirect do not prove the hosted login flow works. Publishing
-and real-account checks require the owner's authorization and setup.
+La sezione **Playlist** della home cerca playlist pubbliche con l'API Web di Spotify, senza un server: l'accesso usa il flusso PKCE e resta nel browser. Al primo uso serve un Client ID Spotify gratuito:
+
+1. Apri [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) e crea un'app.
+2. Aggiungi come **Redirect URI** l'indirizzo mostrato nella sezione Playlist (la home del sito, compreso l'eventuale sottopercorso di GitHub Pages).
+3. In **User Management** aggiungi il tuo nome e l'email del tuo account Spotify.
+4. Incolla il **Client ID** nella sezione Playlist e premi **Accedi con Spotify**.
+
+Dopo l'accesso, la barra di ricerca playlist mostra nome, proprietario e numero di brani. Selezionando una playlist, per ogni brano vengono cercati l'anteprima audio Apple e il testo su LRCLIB; i brani senza anteprima o senza testo vengono saltati. Le canzoni giocabili usano il ritornello (o la strofa ripetuta) come testo in ascolto e il verso successivo con `___` come strofa da indovinare, senza `lyricTimings` e con `previewStart` a 0. Token e Client ID restano solo nel `localStorage` del browser. SoundCloud non è incluso: la registrazione di nuove app è chiusa e non offre un catalogo pubblico usabile senza credenziali.
+
+## Collegare GitHub e salvare con il token
+
+1. Crea un repository su GitHub (pubblico o privato) e carica questo progetto.
+2. Su GitHub: **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
+3. In **Repository access** seleziona solo il repository del sito.
+4. In **Permissions → Repository permissions** imposta **Contents: Read and write** (è l'unico permesso necessario).
+5. Nel pannello Admin, sezione **GitHub & Token**, inserisci:
+   - owner (utente o organizzazione),
+   - nome repository,
+   - branch (`main`),
+   - percorso `public/data/site.json`,
+   - token.
+6. Premi **Salva e verifica connessione**, poi **Salva modifiche**.
+7. Con **Carica da GitHub** rileggi la configurazione remota (le daily locali mancanti vengono unite, senza sovrascrivere quelle pubblicate).
+
+Il file `public/data/site.json` generato con `bun run generate:data` contiene la configurazione predefinita e la daily del giorno. **Attenzione**: rilanciare `generate:data` sovrascrive `public/data/site.json` con i valori predefiniti; dopo aver iniziato a modificare dal pannello, evitalo oppure esporta prima un backup.
+
+All'avvio il sito confronta `updatedAt` di `data/site.json` (pubblicato) con la copia locale nel browser e usa la più recente.
+
+## Pubblicare su GitHub Pages
+
+Il workflow incluso in `.github/workflows/deploy.yml` pubblica automaticamente a ogni push sul branch `main` (o manualmente da **Actions → Deploy GitHub Pages → Run workflow**): installa con Bun, esegue `bun run build` e carica `dist/` con le action ufficiali di GitHub Pages.
+
+1. Metti il progetto su GitHub, branch `main`.
+2. Nel repository: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+3. Fai un push: il sito sarà su `https://<utente>.github.io/<repository>/`.
+4. La build è configurata con `base: './'`, quindi funziona anche nei sottopercorsi di progetto.
+
+Il primo salvataggio dal pannello Admin crea/aggiorna `public/data/site.json` sul repository; il workflow si attiva per quel commit e ripubblica il sito. Attendi la fine del deploy prima di ricaricare la pagina pubblica.
+
+## Sicurezza e limiti (importante)
+
+- L'account `admin` / `admin` è un **controllo locale lato browser** (`sessionStorage`), richiesto dal progetto: non è un'autenticazione server-side e non protegge il codice o il pannello da chi conosce le credenziali. Non condividere un dispositivo con il token salvato.
+- Il token GitHub è salvato solo nel `localStorage` del browser e viene inviato esclusivamente a `api.github.com`. Non viene mai scritto in `site.json`, in file tracciati o in commit. Usa un token fine-grained limitato a un solo repository e con permesso minimo **Contents: Read and write**; revocalo se il dispositivo non è più sicuro.
+- Non inserire token in `.env.local` o in altri file del progetto: questo sito è statico e non legge variabili d'ambiente a runtime. Il file `.env.local` presente nel workspace non viene usato né incluso nella build.
+- Il salvataggio locale e i record di gioco restano nel browser; non c'è una classifica condivisa tra utenti.
+- **Anteprima audio e copertina**: la musica viene dall'anteprima audio ufficiale di 30 secondi (Apple iTunes Preview) salvata in `previewUrl`, con `previewStart`, `artwork` e `lyricTimings` allineati al parlato. Il video YouTube non viene più incorporato: il link resta solo come riferimento nel pannello Admin. Tidal e SoundCloud non offrono un catalogo pubblico utilizzabile senza credenziali o registrazione di un'app e non forniscono testi sincronizzati; per questo l'audio resta l'anteprima Apple. Se l'anteprima non si carica o non parte, il round offre Riprova o Salta brano.
+- I testi delle canzoni sono brevi estratti a scopo di quiz; verifica i diritti prima di un uso commerciale.
+
+## Struttura del progetto
+
+```text
+index.html                     pagina HTML (font Syne + DM Sans, meta italiani)
+vite.config.ts                 React + base './' + porta 3001
+src/shared/types.ts            tipi condivisi (config, brani, daily, colori, punteggi)
+src/shared/defaults.ts         colori, palette, impostazioni, temi e 83 brani predefiniti
+src/shared/game.ts             normalizzazione risposte, punteggio, daily, validazione, coerce
+src/shared/playlist.ts         round automatici da playlist: testi, strofa da indovinare, brano
+src/shared/github.ts           API Contents GitHub (test, load, save) ed errori in italiano
+src/client/playlist.ts         Spotify PKCE, ricerca playlist, brani, anteprime Apple e testi LRCLIB
+src/client/App.tsx             avvio, configurazione, viste, statistiche, volume
+src/client/components/Home.tsx     home dinamica
+src/client/components/PlaylistSection.tsx  categoria Playlist: ricerca playlist Spotify e avvio partita
+src/client/components/Game.tsx     anteprima audio con copertina, timer, Riascolta, fase di pensiero, scelta Giusta/Sbagliata, risultato
+src/client/components/Summary.tsx  riepilogo e record
+src/client/components/Admin.tsx    pannello admin (generali, temi, colori, GitHub)
+src/client/components/AdminSongs.tsx  catalogo brani e archivio daily
+src/client/storage.ts          localStorage/sessionStorage
+src/client/theme.ts            applica i 17 token CSS, theme-color e favicon
+src/client/style.css           tutti gli stili (colori solo tramite variabili CSS)
+scripts/generate-data.ts       rigenera public/data/site.json dai predefiniti
+tests/game.test.ts             test di logica, daily, validazione e GitHub simulato
+.github/workflows/deploy.yml   deploy automatico su GitHub Pages
+```
+
+## Dati predefiniti
+
+- 8 temi: Hit Inglesi, Hit Italiane e Italia Dance 2000 (10 brani ciascuno), Hit Italiane Anni 80 (10), Italia Anni 90 (11), Rock Anni 80–2000 (10), Pop Anni 80–2000 (12) e Hip Hop & Rap Anni 80–2000 (10), per un totale di 83 canzoni; risposte da 3 a 10 caratteri (es. `hurt`, `testa`, `wonderwall`, `loving`).
+- I nuovi brani sono stati trovati con la ricerca playlist di Deezer, verificati con iTunes Search API e LRCLIB e allineati al parlato con Whisper sulle anteprime ufficiali Apple.
+- Ogni brano ha un testo continuo sentito durante l'ascolto (senza `___`, con l'ultima parola evidenziata nell'interfaccia), una strofa successiva da indovinare con `___` dopo almeno 3 parole, e un'anteprima audio ufficiale di 30 secondi con `previewStart` e `artwork`. 80 brani hanno anche `lyricTimings`, i secondi di ogni parola del testo per l'evidenziazione parola per parola; i 3 restanti usano l'evidenziazione dell'ultima parola. Per alcuni brani il testo mostrato è stato accorciato o spostato, così da stare tutto nei secondi di ascolto e finire prima della strofa da indovinare.
+- I secondi di partenza dei video sono ricavati dai testi sincronizzati LRCLIB e restano solo come riferimento; i tempi dell'anteprima e i `lyricTimings` sono allineati al parlato con un riconoscimento vocale (Whisper) sull'anteprima stessa, con controllo incrociato su LRCLIB.
+- `SiteConfig.version` è 2: al caricamento i brani del vecchio formato (v1, con `___` nel solo campo `lyric`) vengono scartati e, se non resta nessun brano valido, il sito usa gli 83 predefiniti.
+- La daily automatica è deterministica: stessa data e stesso catalogo producono la stessa sequenza; una daily generata dal pannello usa un sale casuale e viene salvata nell'archivio.

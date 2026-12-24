@@ -8,7 +8,7 @@
     "strict": true,
     "skipLibCheck": true,
     "noEmit": true,
-    "types": ["vite/client"]
+    "types": ["vite/client", "bun"]
   },
-  "include": ["src/client", "src/shared", "vite.config.ts"]
+  "include": ["src", "tests", "scripts", "vite.config.ts"]
 }
