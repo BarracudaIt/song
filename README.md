@@ -6,7 +6,7 @@ Sito statico (Vite + React 19 + TypeScript) pronto per GitHub Pages: un quiz mus
 
 - **8 temi**: Hit Inglesi, Hit Italiane, Hit Italiane Anni 80, Italia Dance 2000, Italia Anni 90, Rock Anni 80–2000, Pop Anni 80–2000 e Hip Hop & Rap Anni 80–2000, con 83 brani verificati (titolo, artista, anteprima audio di 30 secondi, copertina, secondo di partenza, testo continuo sentito durante l'ascolto, strofa successiva con `___` e risposta; il link YouTube resta come riferimento).
 - **Ricerca nel catalogo**: nella home una barra di ricerca filtra i brani per titolo, artista o tema; un clic su un risultato avvia subito una sfida veloce da un brano.
-- **Categoria Playlist (Spotify)**: una barra di ricerca dedicata cerca playlist pubbliche su Spotify; scegliendo un risultato il gioco prepara i round con le canzoni della playlist (testo da LRCLIB, anteprima e copertina da Apple iTunes). Serve un Client ID Spotify gratuito, salvato solo nel browser.
+- **Categoria Playlist (Deezer)**: una barra di ricerca dedicata cerca playlist pubbliche su Deezer; scegliendo un risultato il gioco prepara i round con le canzoni della playlist (testo da LRCLIB, anteprima e copertina da Apple iTunes). Non serve alcun account o chiave.
 - **Sfida veloce** (5 canzoni a caso, tema singolo o mix) con una bustina salvata nel browser: i brani non si ripetono finché non finisce il catalogo del tema. **Daily Challenge** da 10 canzoni, bilanciata tra i temi e uguale per tutti.
 - **Archivio delle daily**: ogni giorno la sfida viene salvata come fotografia completa dei brani. Le sfide passate restano giocabili e resistono a modifiche o eliminazioni del catalogo.
 - **Punteggio**: punti base + bonus serie per risposte consecutive. Il bonus velocità non si applica più: il testo si svela dopo i secondi di pensiero. Record salvati nel browser.
@@ -52,16 +52,13 @@ Il pulsante **Salva modifiche**:
 - se la connessione GitHub è completa, crea un commit su `public/data/site.json`;
 - altrimenti salva solo nel `localStorage` di quel browser e mostra un avviso.
 
-## Categoria Playlist (Spotify)
+## Categoria Playlist (Deezer)
 
-La sezione **Playlist** della home cerca playlist pubbliche con l'API Web di Spotify, senza un server: l'accesso usa il flusso PKCE e resta nel browser. Al primo uso serve un Client ID Spotify gratuito:
+La sezione **Playlist** della home cerca playlist pubbliche con l'API pubblica di Deezer, senza un server e senza account. Deezer non permette chiamate `fetch` dal browser (manca l'header CORS), ma risponde in JSONP: il sito carica la risposta come script con un callback temporaneo.
 
-1. Apri [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) e crea un'app.
-2. Aggiungi come **Redirect URI** l'indirizzo mostrato nella sezione Playlist (la home del sito, compreso l'eventuale sottopercorso di GitHub Pages).
-3. In **User Management** aggiungi il tuo nome e l'email del tuo account Spotify.
-4. Incolla il **Client ID** nella sezione Playlist e premi **Accedi con Spotify**.
+La barra di ricerca mostra nome, proprietario e numero di brani delle playlist trovate. Selezionando una playlist, per ogni brano vengono cercati l'anteprima audio Apple e il testo su LRCLIB; i brani senza anteprima o senza testo vengono saltati. Le canzoni giocabili usano il ritornello (o la strofa ripetuta) come testo in ascolto e il verso successivo con `___` come strofa da indovinare, senza `lyricTimings` e con `previewStart` a 0.
 
-Dopo l'accesso, la barra di ricerca playlist mostra nome, proprietario e numero di brani. Selezionando una playlist, per ogni brano vengono cercati l'anteprima audio Apple e il testo su LRCLIB; i brani senza anteprima o senza testo vengono saltati. Le canzoni giocabili usano il ritornello (o la strofa ripetuta) come testo in ascolto e il verso successivo con `___` come strofa da indovinare, senza `lyricTimings` e con `previewStart` a 0. Token e Client ID restano solo nel `localStorage` del browser. SoundCloud non è incluso: la registrazione di nuove app è chiusa e non offre un catalogo pubblico usabile senza credenziali.
+Spotify non è più usato: l'API Web richiede un'app personale con Spotify Premium e l'account in allowlist, e le playlist ufficiali di Spotify non sono leggibili. SoundCloud non è incluso: la registrazione di nuove app è chiusa e non offre un catalogo pubblico usabile senza credenziali.
 
 ## Collegare GitHub e salvare con il token
 
@@ -112,10 +109,10 @@ src/shared/defaults.ts         colori, palette, impostazioni, temi e 83 brani pr
 src/shared/game.ts             normalizzazione risposte, punteggio, daily, validazione, coerce
 src/shared/playlist.ts         round automatici da playlist: testi, strofa da indovinare, brano
 src/shared/github.ts           API Contents GitHub (test, load, save) ed errori in italiano
-src/client/playlist.ts         Spotify PKCE, ricerca playlist, brani, anteprime Apple e testi LRCLIB
+src/client/playlist.ts         Deezer (JSONP), ricerca playlist e brani, anteprime Apple e testi LRCLIB
 src/client/App.tsx             avvio, configurazione, viste, statistiche, volume
 src/client/components/Home.tsx     home dinamica
-src/client/components/PlaylistSection.tsx  categoria Playlist: ricerca playlist Spotify e avvio partita
+src/client/components/PlaylistSection.tsx  categoria Playlist: ricerca playlist Deezer e avvio partita
 src/client/components/Game.tsx     anteprima audio con copertina, timer, Riascolta, fase di pensiero, scelta Giusta/Sbagliata, risultato
 src/client/components/Summary.tsx  riepilogo e record
 src/client/components/Admin.tsx    pannello admin (generali, temi, colori, GitHub)

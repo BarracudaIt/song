@@ -63,7 +63,7 @@ function stripAccents(value: string): string {
   return value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
 }
 
-/** Forma compatta per confrontare titoli e artisti tra Spotify, Apple e LRCLIB. */
+/** Forma compatta per confrontare titoli e artisti tra playlist, Apple e LRCLIB. */
 export function normalizeForMatch(value: string): string {
   return stripAccents(value)
     .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
