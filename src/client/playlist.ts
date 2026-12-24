@@ -15,6 +15,39 @@ const PKCE_KEY = 'lyricrush.spotify.pkce.v1'
 /** Errore di autenticazione Spotify: bisogna accedere di nuovo. */
 export class SpotifyAuthError extends Error {}
 
+/** Errore HTTP restituito dall'API Spotify (con stato e messaggio originali). */
+class SpotifyApiError extends Error {
+  status: number
+  detail: string
+  reason: string
+  constructor(status: number, detail: string, reason: string) {
+    super(`Spotify ha risposto con un errore (HTTP ${status}${detail ? `: ${detail}` : ''}). Riprova tra poco.`)
+    this.status = status
+    this.detail = detail
+    this.reason = reason
+  }
+}
+
+async function readSpotifyError(response: Response): Promise<{ detail: string; reason: string }> {
+  try {
+    const data = (await response.json()) as {
+      error?: { message?: unknown; reason?: unknown } | string
+      error_description?: unknown
+    }
+    if (typeof data.error === 'string') return { detail: data.error, reason: '' }
+    const err = data.error
+    if (err && typeof err === 'object') {
+      return {
+        detail: typeof err.message === 'string' ? err.message : '',
+        reason: typeof err.reason === 'string' ? err.reason : '',
+      }
+    }
+    if (typeof data.error_description === 'string') return { detail: data.error_description, reason: '' }
+  } catch {
+    // Corpo non leggibile: resta solo lo stato HTTP.
+  }
+  return { detail: '', reason: '' }
+}
 export type SpotifyTokens = {
   accessToken: string
   refreshToken: string
@@ -231,11 +264,23 @@ async function spotifyGet<T>(
       continue
     }
     if (response.status === 401) throw new SpotifyAuthError('Sessione Spotify scaduta. Accedi di nuovo.')
-    if (response.status === 429) {
-      throw new Error('Spotify ha troppe richieste in corso. Aspetta qualche secondo e riprova.')
-    }
     if (!response.ok) {
-      throw new Error('Ricerca Spotify non disponibile in questo momento. Riprova tra poco.')
+      const { detail, reason } = await readSpotifyError(response)
+      const suffix = detail ? ` (${detail})` : ''
+      if (response.status === 429) {
+        if (reason === 'QUOTA_EXCEEDED') {
+          throw new Error(
+            'Hai esaurito la quota dell\'app Spotify personale. Riprova più tardi o crea un\'altra app su developer.spotify.com/dashboard.',
+          )
+        }
+        throw new Error('Spotify ha troppe richieste in corso. Aspetta qualche secondo e riprova.')
+      }
+      if (response.status === 403) {
+        throw new Error(
+          `Spotify ha rifiutato la richiesta (HTTP 403${suffix}). Controlla che l'account usato sia in User Management dell'app, che l'app sia in modalità Personal e che il proprietario dell'app abbia Spotify Premium.`,
+        )
+      }
+      throw new SpotifyApiError(response.status, detail, reason)
     }
     return (await response.json()) as T
   }
@@ -250,7 +295,7 @@ export async function searchSpotifyPlaylists(
   const data = await spotifyGet<{ playlists?: { items?: unknown[] } }>(
     clientId,
     '/search',
-    { q: query, type: 'playlist', limit: '12' },
+    { q: query, type: 'playlist', limit: '10' },
     signal,
   )
   const playlists: SpotifyPlaylist[] = []
@@ -261,17 +306,19 @@ export async function searchSpotifyPlaylists(
       name?: unknown
       owner?: { display_name?: unknown }
       images?: { url?: unknown }[]
+      items?: { total?: unknown }
       tracks?: { total?: unknown }
     }
     if (typeof p.id !== 'string' || typeof p.name !== 'string') continue
     const image = Array.isArray(p.images)
       ? p.images.map((item) => item?.url).find((url): url is string => typeof url === 'string')
       : undefined
+    const total = p.items?.total ?? p.tracks?.total
     playlists.push({
       id: p.id,
       name: p.name,
       owner: typeof p.owner?.display_name === 'string' ? p.owner.display_name : 'Spotify',
-      tracks: typeof p.tracks?.total === 'number' ? p.tracks.total : 0,
+      tracks: typeof total === 'number' ? total : 0,
       image,
     })
   }
@@ -292,19 +339,28 @@ export async function getSpotifyPlaylistTracks(
   signal?: AbortSignal,
 ): Promise<PlaylistTrack[]> {
   const encoded = encodeURIComponent(playlistId)
+  const editorialMessage =
+    'Spotify non permette di leggere questa playlist con un\'app personale (di solito sono quelle ufficiali di Spotify). Scegli una playlist creata da un utente.'
   let data: { items?: unknown[] }
   try {
     data = await spotifyGet<{ items?: unknown[] }>(clientId, `/playlists/${encoded}/items`, { limit: '60' }, signal)
   } catch (error) {
     if (error instanceof SpotifyAuthError || signal?.aborted) throw error
-    data = await spotifyGet<{ items?: unknown[] }>(clientId, `/playlists/${encoded}/tracks`, { limit: '60' }, signal)
+    if (error instanceof SpotifyApiError && error.status === 404) throw new Error(editorialMessage)
+    try {
+      data = await spotifyGet<{ items?: unknown[] }>(clientId, `/playlists/${encoded}/tracks`, { limit: '60' }, signal)
+    } catch (fallback) {
+      if (fallback instanceof SpotifyApiError && fallback.status === 404) throw new Error(editorialMessage)
+      if (error instanceof Error) throw error
+      throw fallback
+    }
   }
   const tracks: PlaylistTrack[] = []
   const seen = new Set<string>()
   for (const entry of data.items ?? []) {
     if (!entry || typeof entry !== 'object') continue
     const row = entry as { track?: RawTrack | null; item?: RawTrack | null }
-    const track = row.track ?? row.item ?? null
+    const track = row.item ?? row.track ?? null
     if (!track || typeof track !== 'object') continue
     if (typeof track.id !== 'string' || typeof track.name !== 'string' || !track.name.trim()) continue
     if (seen.has(track.id)) continue
