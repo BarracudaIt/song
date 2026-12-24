@@ -448,6 +448,10 @@ export function coerceConfig(raw: unknown): SiteConfig {
     ? rawSongs.map(coerceSong).filter((s): s is Song => Boolean(s))
     : cloneConfig(DEFAULT_CONFIG.songs)
   const dailyChallenges = coerceDailyMap(raw.dailyChallenges)
+  const youtubeApiKey =
+    typeof raw.youtubeApiKey === 'string'
+      ? raw.youtubeApiKey.replace(/[\u200B-\u200D\u2060\uFEFF]/g, '').replace(/\s+/g, '').slice(0, 200)
+      : ''
   return {
     version: 2,
     updatedAt:
@@ -459,6 +463,7 @@ export function coerceConfig(raw: unknown): SiteConfig {
     themes: themes.length > 0 ? themes : cloneConfig(DEFAULT_CONFIG.themes),
     songs: songs.length > 0 ? songs : cloneConfig(DEFAULT_CONFIG.songs),
     dailyChallenges,
+    ...(youtubeApiKey ? { youtubeApiKey } : {}),
   }
 }
 
@@ -519,6 +524,15 @@ export function validateConfig(config: SiteConfig): string[] {
   if (s.speedBonus < 0 || s.speedBonus > 1000) errors.push('Il bonus velocità deve essere tra 0 e 1000.')
   if (s.streakBonus < 0 || s.streakBonus > 100) errors.push('Il bonus serie deve essere tra 0 e 100.')
   if (s.defaultVolume < 0 || s.defaultVolume > 100) errors.push('Il volume predefinito deve essere tra 0 e 100.')
+  const ytKey = config.youtubeApiKey?.trim() ?? ''
+  if (ytKey) {
+    if (ytKey.startsWith('AQ.'))
+      errors.push(
+        'La chiave YouTube è di Google AI Studio (AQ.). Usa una chiave di Google Cloud che inizia con AIza...',
+      )
+    else if (!/^AIza[0-9A-Za-z_-]{30,}$/.test(ytKey))
+      errors.push('La chiave API YouTube deve iniziare con AIza... e avere almeno 34 caratteri.')
+  }
 
   if (config.themes.length === 0) errors.push('Aggiungi almeno un tema.')
   const themeIds = new Set<string>()

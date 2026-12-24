@@ -31,6 +31,11 @@ import type {
   SiteConfig,
   Theme,
 } from '../../shared/types'
+import {
+  looksLikeGoogleApiKey,
+  sanitizeYouTubeKey,
+  verifyYouTubeKey,
+} from '../playlist'
 import { readAdminSession, writeAdminSession } from '../storage'
 import { applyTheme } from '../theme'
 import {
@@ -426,6 +431,39 @@ export function AdminPanel({
 
 function GeneralTab({ draft, onEdit }: { draft: SiteConfig; onEdit: EditDraft }) {
   const s = draft.settings
+  const youtubeKey = draft.youtubeApiKey ?? ''
+  const [keyCheck, setKeyCheck] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
+  const [checkingKey, setCheckingKey] = useState(false)
+
+  async function handleCheckKey() {
+    if (checkingKey) return
+    const key = sanitizeYouTubeKey(youtubeKey)
+    setKeyCheck(null)
+    if (!key) {
+      setKeyCheck({ kind: 'error', text: 'Inserisci la chiave API YouTube.' })
+      return
+    }
+    if (key.startsWith('AQ.')) {
+      setKeyCheck({
+        kind: 'error',
+        text: 'Questa è una chiave di Google AI Studio (AQ.). Usa una chiave di Google Cloud (AIza...).',
+      })
+      return
+    }
+    if (!looksLikeGoogleApiKey(key)) {
+      setKeyCheck({ kind: 'error', text: 'La chiave deve iniziare con AIza... e avere almeno 34 caratteri.' })
+      return
+    }
+    setCheckingKey(true)
+    try {
+      await verifyYouTubeKey(key)
+      setKeyCheck({ kind: 'ok', text: 'Chiave valida: YouTube Data API v3 risponde.' })
+    } catch (error) {
+      setKeyCheck({ kind: 'error', text: errorText(error) })
+    } finally {
+      setCheckingKey(false)
+    }
+  }
 
   function setText(key: 'siteName' | 'tagline', value: string) {
     onEdit((next) => {
@@ -532,6 +570,54 @@ function GeneralTab({ draft, onEdit }: { draft: SiteConfig; onEdit: EditDraft })
           {num('answerMinChars', 'Minimo caratteri risposta', 'Minimo 3, massimo 10.', 3, 10, 'caratteri')}
           {num('answerMaxChars', 'Massimo caratteri risposta', 'Minimo 3, massimo 10. Valida le risposte del catalogo.', 3, 10, 'caratteri')}
           {num('defaultVolume', 'Volume predefinito', 'Volume del player per chi non ha ancora salvato una preferenza.', 0, 100, '%')}
+        </div>
+      </section>
+
+      <section className="admin-card">
+        <h3>Chiave YouTube</h3>
+        <div className="field-grid field-grid--1">
+          <label className="field">
+            <span>Chiave API YouTube Data v3</span>
+            <input
+              type="text"
+              value={youtubeKey}
+              maxLength={200}
+              placeholder="AIza..."
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(event) => {
+                const value = sanitizeYouTubeKey(event.target.value)
+                onEdit((next) => {
+                  if (value) next.youtubeApiKey = value
+                  else delete next.youtubeApiKey
+                })
+                setKeyCheck(null)
+              }}
+            />
+            <small>
+              Serve alla sezione Playlist per cercare e leggere le playlist su YouTube. Inizia con
+              AIza... e si salva nella configurazione del sito (site.json): limitala a YouTube Data
+              API v3 e ai siti web consentiti in Google Cloud.
+            </small>
+          </label>
+        </div>
+        <div className="admin-card-actions">
+          <button
+            type="button"
+            className="btn btn-outline btn-small"
+            onClick={() => void handleCheckKey()}
+            disabled={checkingKey}
+          >
+            {checkingKey ? 'Verifico...' : 'Verifica chiave'}
+          </button>
+          {keyCheck && (
+            <span
+              className={`admin-alert admin-alert--${keyCheck.kind === 'ok' ? 'ok' : 'error'}`}
+              role={keyCheck.kind === 'error' ? 'alert' : 'status'}
+            >
+              {keyCheck.text}
+            </span>
+          )}
         </div>
       </section>
 

@@ -2,13 +2,11 @@ import {
   buildPlaylistSong,
   normalizeForMatch,
   parseVideoTitle,
-  parseYouTubeDuration,
   primaryArtist,
 } from '../shared/playlist'
 import type { DailySong, GameSettings } from '../shared/types'
-import type { PlaylistLyrics, PlaylistVideo } from '../shared/playlist'
+import type { AppleTrackMatch, PlaylistLyrics, PlaylistTrack } from '../shared/playlist'
 
-const KEY_STORAGE = 'lyricrush.youtube.key.v1'
 const API_BASE = 'https://www.googleapis.com/youtube/v3'
 
 export type PlaylistSummary = {
@@ -21,7 +19,6 @@ export type PlaylistSummary = {
 
 /**
  * Ripulisce la chiave incollata: toglie spazi, a capo, caratteri invisibili e apici.
- * Una chiave copiata male (solo spazi) farebbe partire la richiesta senza chiave.
  */
 export function sanitizeYouTubeKey(value: string): string {
   return value
@@ -33,24 +30,6 @@ export function sanitizeYouTubeKey(value: string): string {
 /** Una chiave di Google Cloud inizia con "AIza". Le chiavi di AI Studio iniziano con "AQ.". */
 export function looksLikeGoogleApiKey(key: string): boolean {
   return /^AIza[0-9A-Za-z_-]{30,}$/.test(key)
-}
-
-export function readYouTubeKey(): string {
-  try {
-    return sanitizeYouTubeKey(window.localStorage.getItem(KEY_STORAGE) ?? '')
-  } catch {
-    return ''
-  }
-}
-
-export function writeYouTubeKey(key: string): void {
-  try {
-    const value = sanitizeYouTubeKey(key)
-    if (value) window.localStorage.setItem(KEY_STORAGE, value)
-    else window.localStorage.removeItem(KEY_STORAGE)
-  } catch {
-    // Private mode: l'app continua a funzionare in memoria.
-  }
 }
 
 async function youtubeGet<T>(
@@ -110,7 +89,9 @@ async function youtubeError(response: Response): Promise<Error> {
     hasDetail('API_KEY_INVALID') ||
     lower.includes('api key not valid')
   ) {
-    return new Error('Chiave API YouTube non valida. Copiala di nuovo da Google Cloud e incollala qui.')
+    return new Error(
+      "Chiave API YouTube non valida. Controllala in Admin → Generali → Chiave YouTube e salva.",
+    )
   }
   if (
     reason === 'quotaExceeded' ||
@@ -119,7 +100,7 @@ async function youtubeError(response: Response): Promise<Error> {
     lower.includes('quota')
   ) {
     return new Error(
-      "Quota dell'API YouTube esaurita. La ricerca si azzera ogni giorno; per giocare subito puoi usare un'altra chiave.",
+      "Quota dell'API YouTube esaurita. La ricerca si azzera ogni giorno; per giocare subito puoi usare un'altra chiave nel pannello Admin.",
     )
   }
   if (
@@ -154,12 +135,12 @@ async function youtubeError(response: Response): Promise<Error> {
   }
   if (code === 403 && hasDetail('ACCESS_DENIED')) {
     return new Error(
-      'Google non ha ricevuto la chiave API. Copia di nuovo la chiave da Google Cloud Console (inizia con AIza...), incollala nel campo e premi Salva chiave.',
+      'Google non ha ricevuto la chiave API. Controllala nel pannello Admin (Generali → Chiave YouTube): deve iniziare con AIza... Poi salva e riprova.',
     )
   }
   if (code === 401) {
     return new Error(
-      'Google non accetta questa chiave per YouTube Data API v3. Usa la chiave creata in Google Cloud Console (inizia con AIza...).',
+      'Google non accetta questa chiave per YouTube Data API v3. Usa una chiave creata in Google Cloud Console (inizia con AIza...).',
     )
   }
   if (code === 404) return new Error('Playlist non trovata o non pubblica.')
@@ -282,7 +263,6 @@ async function fetchAllPlaylistItems(
           resourceId?: { videoId?: unknown }
         }
         contentDetails?: { videoId?: unknown }
-        status?: { privacyStatus?: unknown }
       }[]
       nextPageToken?: unknown
     }>('playlistItems', params, key, signal)
@@ -313,38 +293,6 @@ async function fetchAllPlaylistItems(
   return items
 }
 
-type VideoInfo = { durationSec: number; embeddable: boolean }
-
-/** Durata e possibilità di incorporamento dei video (una richiesta ogni 50 video). */
-async function fetchVideoInfo(
-  key: string,
-  ids: string[],
-  signal?: AbortSignal,
-): Promise<Map<string, VideoInfo>> {
-  const infos = new Map<string, VideoInfo>()
-  for (let offset = 0; offset < ids.length; offset += 50) {
-    const chunk = ids.slice(offset, offset + 50)
-    const data = await youtubeGet<{
-      items?: {
-        id?: unknown
-        contentDetails?: { duration?: unknown }
-        status?: { embeddable?: unknown; privacyStatus?: unknown }
-      }[]
-    }>('videos', { part: 'contentDetails,status', id: chunk.join(',') }, key, signal)
-    for (const row of data.items ?? []) {
-      if (typeof row.id !== 'string') continue
-      const durationSec = parseYouTubeDuration(
-        typeof row.contentDetails?.duration === 'string' ? row.contentDetails.duration : '',
-      )
-      if (!durationSec) continue
-      const privacy = row.status?.privacyStatus
-      const embeddable = row.status?.embeddable !== false && (privacy === undefined || privacy === 'public' || privacy === 'unlisted')
-      infos.set(row.id, { durationSec, embeddable })
-    }
-  }
-  return infos
-}
-
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
   const controller = new AbortController()
   const timer = window.setTimeout(() => controller.abort(), 9000)
@@ -366,13 +314,75 @@ const VERSION_HINT =
   /\b(remix|live|acoustic|instrumental|karaoke|cover|tribute|sped up|slowed|reverb|nightcore|edit|demo|version|remaster(ed)?)\b/i
 
 /**
- * Cerca il testo sincronizzato su LRCLIB. Accetta solo testi con tempi e con una
- * durata vicina a quella del video, così i tempi restano allineati all'audio.
+ * Cerca il brano su iTunes per avere l'anteprima audio ufficiale e la copertina.
+ * È lo stesso metodo usato dai brani del catalogo.
+ */
+async function fetchAppleTrack(
+  artist: string,
+  title: string,
+  durationMs: number | undefined,
+  signal?: AbortSignal,
+): Promise<AppleTrackMatch | null> {
+  const query = `${primaryArtist(artist)} ${title}`
+  const data = await fetchJson<{ results?: unknown[] }>(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=10&media=music`,
+    signal,
+  )
+  if (!data || !Array.isArray(data.results)) return null
+  const targetTitle = normalizeForMatch(title)
+  const targetArtist = normalizeForMatch(primaryArtist(artist))
+  let best: { score: number; match: AppleTrackMatch } | null = null
+  for (const entry of data.results) {
+    if (!entry || typeof entry !== 'object') continue
+    const r = entry as {
+      trackName?: unknown
+      artistName?: unknown
+      previewUrl?: unknown
+      artworkUrl100?: unknown
+      trackTimeMillis?: unknown
+    }
+    if (typeof r.previewUrl !== 'string' || !/^https?:\/\//i.test(r.previewUrl)) continue
+    if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
+    const name = normalizeForMatch(r.trackName)
+    const by = normalizeForMatch(r.artistName)
+    let score = 0
+    if (name === targetTitle) score += 50
+    else if (name.includes(targetTitle) || targetTitle.includes(name)) score += 20
+    else continue
+    if (by.includes(targetArtist) || targetArtist.includes(by)) score += 25
+    else continue
+    if (r.trackName !== title && VERSION_HINT.test(r.trackName)) score -= 20
+    if (typeof r.trackTimeMillis === 'number' && durationMs && durationMs > 0) {
+      const diff = Math.abs(r.trackTimeMillis - durationMs) / 1000
+      if (diff <= 4) score += 10
+      else if (diff > 25) score -= 10
+    }
+    if (!best || score > best.score) {
+      const artwork =
+        typeof r.artworkUrl100 === 'string'
+          ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.')
+          : undefined
+      best = {
+        score,
+        match: {
+          previewUrl: r.previewUrl,
+          artwork,
+          trackTimeMillis: typeof r.trackTimeMillis === 'number' ? r.trackTimeMillis : undefined,
+        },
+      }
+    }
+  }
+  return best?.match ?? null
+}
+
+/**
+ * Cerca il testo su LRCLIB. Accetta testi con tempi o in testo semplice, ma solo
+ * con titolo, artista e durata vicini a quelli del brano.
  */
 async function fetchLyrics(
   artist: string,
   title: string,
-  durationSec: number,
+  durationMs: number | undefined,
   signal?: AbortSignal,
 ): Promise<PlaylistLyrics | null> {
   const params = new URLSearchParams({ track_name: title, artist_name: primaryArtist(artist) })
@@ -388,7 +398,6 @@ async function fetchLyrics(
       artistName?: unknown
       syncedLyrics?: unknown
       plainLyrics?: unknown
-      lyricsfile?: unknown
       instrumental?: unknown
       duration?: unknown
     }
@@ -396,9 +405,7 @@ async function fetchLyrics(
     if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
     const synced = typeof r.syncedLyrics === 'string' && r.syncedLyrics.trim() ? r.syncedLyrics : null
     const plain = typeof r.plainLyrics === 'string' && r.plainLyrics.trim() ? r.plainLyrics : null
-    const lyricsfile = typeof r.lyricsfile === 'string' && r.lyricsfile.trim() ? r.lyricsfile : null
-    if (!synced && !lyricsfile) continue
-    if (typeof r.duration !== 'number' || Math.abs(r.duration - durationSec) > 6) continue
+    if (!synced && !plain) continue
     const name = normalizeForMatch(r.trackName)
     const by = normalizeForMatch(r.artistName)
     let score = 0
@@ -407,11 +414,15 @@ async function fetchLyrics(
     else continue
     if (by.includes(targetArtist) || targetArtist.includes(by)) score += 20
     else continue
-    score += Math.max(0, 12 - Math.abs(r.duration - durationSec))
-    if (lyricsfile) score += 5
+    if (synced) score += 10
+    if (typeof r.duration === 'number' && durationMs) {
+      const diff = Math.abs(r.duration - durationMs / 1000)
+      if (diff <= 5) score += 10
+      else if (diff > 25) score -= 10
+    }
     if (VERSION_HINT.test(r.trackName) && !VERSION_HINT.test(title)) score -= 10
     if (!best || score > best.score) {
-      best = { score, lyrics: { syncedLyrics: synced, lyricsfile, plainLyrics: plain } }
+      best = { score, lyrics: { syncedLyrics: synced, plainLyrics: plain } }
     }
   }
   return best?.lyrics ?? null
@@ -420,33 +431,26 @@ async function fetchLyrics(
 const CONCURRENCY = 5
 
 /**
- * Prepara i round per tutti i brani giocabili di una playlist YouTube:
- * legge l'intera playlist, scarta i video non incorporabili o senza testo
- * sincronizzato, e restituisce le canzoni nell'ordine della playlist.
+ * Prepara i round per tutti i brani di una playlist YouTube:
+ * legge l'elenco dei video da YouTube e, per ognuno, cerca l'anteprima audio e
+ * la copertina su iTunes e il testo su LRCLIB (come faceva prima la categoria).
+ * Restituisce solo i brani giocabili, nell'ordine della playlist.
  */
 export async function loadPlaylistSongs(params: {
   key: string
   playlistId: string
   playlistName: string
   settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
-  listenSeconds: number
   signal?: AbortSignal
   onProgress?: (found: number, total: number, processed?: number) => void
 }): Promise<DailySong[]> {
-  const { key, playlistId, playlistName, settings, listenSeconds, signal, onProgress } = params
+  const { key, playlistId, playlistName, settings, signal, onProgress } = params
   onProgress?.(0, 0)
   const items = await fetchAllPlaylistItems(key, playlistId, signal)
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   if (items.length === 0) return []
-  const infos = await fetchVideoInfo(key, items.map((item) => item.id), signal)
-  const candidates = items
-    .map((item) => ({ item, info: infos.get(item.id) }))
-    .filter((entry): entry is { item: RawPlaylistItem; info: VideoInfo } =>
-      Boolean(entry.info && entry.info.embeddable && entry.info.durationSec >= 45),
-    )
-  const total = candidates.length
+  const total = items.length
   onProgress?.(0, total)
-  if (total === 0) return []
   const results: (DailySong | null)[] = new Array(total).fill(null)
   let next = 0
   let found = 0
@@ -455,22 +459,25 @@ export async function loadPlaylistSongs(params: {
     while (!signal?.aborted) {
       const index = next++
       if (index >= total) return
-      const { item, info } = candidates[index]!
+      const item = items[index]!
       try {
         const { artist, title } = parseVideoTitle(item.title, item.channelTitle)
         if (artist && title) {
-          const lyrics = await fetchLyrics(artist, title, info.durationSec, signal)
-          if (lyrics && !signal?.aborted) {
-            const video: PlaylistVideo = {
-              id: item.id,
-              title,
-              artist,
-              durationSec: info.durationSec,
-            }
-            const song = buildPlaylistSong({ video, lyrics, playlistId, playlistName, settings, listenSeconds })
-            if (song) {
-              results[index] = song
-              found++
+          const apple = await fetchAppleTrack(artist, title, undefined, signal)
+          if (apple && !signal?.aborted) {
+            const lyrics = await fetchLyrics(artist, title, apple.trackTimeMillis, signal)
+            if (lyrics && !signal?.aborted) {
+              const track: PlaylistTrack = {
+                id: item.id,
+                title,
+                artist,
+                durationMs: apple.trackTimeMillis,
+              }
+              const song = buildPlaylistSong({ track, apple, lyrics, playlistId, playlistName, settings })
+              if (song) {
+                results[index] = song
+                found++
+              }
             }
           }
         }

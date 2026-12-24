@@ -84,6 +84,8 @@ export type SiteConfig = {
   themes: Theme[]
   songs: Song[]
   dailyChallenges: Record<string, DailyChallenge>
+  /** Chiave API di YouTube Data API v3, impostata dal pannello Admin. */
+  youtubeApiKey?: string
 }
 
 export type ScoreBreakdown = {

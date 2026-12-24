@@ -3626,6 +3626,18 @@ kbd {
   max-width: 74ch;
 }
 
+.admin-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.admin-card-actions .admin-alert {
+  margin: 0;
+}
+
 .admin-card {
   display: flex;
   flex-direction: column;

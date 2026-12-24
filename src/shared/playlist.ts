@@ -6,6 +6,21 @@ export type PlaylistLyrics = {
   plainLyrics?: string | null
 }
 
+export type PlaylistTrack = {
+  id: string
+  title: string
+  artist: string
+  durationMs?: number
+  cover?: string
+}
+
+/** Dati di un brano trovato su iTunes (anteprima audio e copertina). */
+export type AppleTrackMatch = {
+  previewUrl: string
+  artwork?: string
+  trackTimeMillis?: number
+}
+
 export type PlaylistVideo = {
   id: string
   title: string
@@ -506,7 +521,136 @@ export function timedLinesFor(lyrics: PlaylistLyrics, durationSec?: number): Tim
   return lrcLines.length >= 2 ? lrcLines : []
 }
 
+type RoundText = { lyric: string; guessLyric: string; answer: string }
+
+function parseSyncedStanzas(synced: string): string[][] {
+  const stanzas: string[][] = []
+  let current: string[] = []
+  let lastTime = -Infinity
+  for (const rawLine of synced.split(/\r?\n/)) {
+    const match = /^\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]\s*(.*)$/.exec(rawLine.trim())
+    if (!match) continue
+    const time = Number(match[1]) * 60 + Number(match[2]!.replace(':', '.'))
+    const text = match[3]!.trim()
+    if (!isUsableLyricLine(text)) continue
+    if (current.length > 0 && time - lastTime > 12) {
+      stanzas.push(current)
+      current = []
+    }
+    current.push(text)
+    lastTime = time
+  }
+  if (current.length > 0) stanzas.push(current)
+  return stanzas
+}
+
+function parsePlainStanzas(plain: string): string[][] {
+  const stanzas: string[][] = []
+  let current: string[] = []
+  for (const rawLine of plain.split(/\r?\n/)) {
+    const text = rawLine.trim()
+    if (!text || /^\[.*\]$/.test(text)) {
+      if (current.length > 0) {
+        stanzas.push(current)
+        current = []
+      }
+      continue
+    }
+    if (!isUsableLyricLine(text)) continue
+    current.push(text)
+  }
+  if (current.length > 0) stanzas.push(current)
+  return stanzas
+}
+
+function roundFromStanzas(
+  stanzas: string[][],
+  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
+): RoundText | null {
+  if (stanzas.length === 0) return null
+  const counts = new Map<string, number>()
+  const keyed = stanzas.map((lines) => {
+    const key = lines.map((line) => normalizeForMatch(line)).join(' | ')
+    counts.set(key, (counts.get(key) ?? 0) + 1)
+    return { lines, key }
+  })
+  const ordered = [...keyed].sort((a, b) => {
+    const diff = (counts.get(b.key) ?? 0) - (counts.get(a.key) ?? 0)
+    if (diff !== 0) return diff
+    const aHasRange = a.lines.length >= 2 && a.lines.length <= 8 ? 1 : 0
+    const bHasRange = b.lines.length >= 2 && b.lines.length <= 8 ? 1 : 0
+    return bHasRange - aHasRange
+  })
+  for (const { lines } of ordered) {
+    for (let index = 0; index + 1 < lines.length; index++) {
+      const heard = lines[index]!
+      const next = lines[index + 1]!
+      if (heard.length > 180) continue
+      const blanked = blankLine(next, settings)
+      if (!blanked) continue
+      return { lyric: heard, guessLyric: blanked.guessLyric, answer: blanked.answer }
+    }
+  }
+  return null
+}
+
+/** Sceglie due versi consecutivi (ritornello se possibile) e prepara la strofa da indovinare. */
+export function pickPlaylistRound(
+  lyrics: PlaylistLyrics,
+  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
+): RoundText | null {
+  if (lyrics.syncedLyrics?.trim()) {
+    const round = roundFromStanzas(parseSyncedStanzas(lyrics.syncedLyrics), settings)
+    if (round) return round
+  }
+  if (lyrics.plainLyrics?.trim()) {
+    return roundFromStanzas(parsePlainStanzas(lyrics.plainLyrics), settings)
+  }
+  return null
+}
+
+/**
+ * Costruisce un brano da playlist: audio dall'anteprima Apple, copertina e
+ * testo da LRCLIB. Il video YouTube resta solo come riferimento.
+ */
 export function buildPlaylistSong(params: {
+  track: PlaylistTrack
+  apple: AppleTrackMatch
+  lyrics: PlaylistLyrics
+  playlistId: string
+  playlistName: string
+  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
+}): DailySong | null {
+  const { track, apple, lyrics, playlistId, playlistName, settings } = params
+  if (!/^[A-Za-z0-9_-]{11}$/.test(track.id)) return null
+  if (!apple.previewUrl || !/^https?:\/\//i.test(apple.previewUrl)) return null
+  const title = track.title.trim().slice(0, 120)
+  const artist = track.artist.trim().slice(0, 120)
+  if (!title || !artist) return null
+  const round = pickPlaylistRound(lyrics, settings)
+  if (!round) return null
+  const artwork = apple.artwork ?? track.cover
+  const song: DailySong = {
+    id: `pl-${playlistId}-${track.id}`.slice(0, 80),
+    themeId: `playlist:${playlistId}`,
+    title,
+    artist,
+    youtubeId: track.id,
+    start: 0,
+    lyric: round.lyric.slice(0, 480),
+    guessLyric: round.guessLyric.slice(0, 240),
+    answer: round.answer.slice(0, 30),
+    accepted: [],
+    enabled: true,
+    previewUrl: apple.previewUrl,
+    previewStart: 0,
+    themeName: playlistName.slice(0, 50),
+  }
+  if (artwork && /^https?:\/\//i.test(artwork)) song.artwork = artwork
+  return song
+}
+
+export function buildPlaylistTimedSong(params: {
   video: PlaylistVideo
   lyrics: PlaylistLyrics
   playlistId: string

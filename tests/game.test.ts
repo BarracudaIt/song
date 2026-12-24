@@ -671,26 +671,39 @@ describe('playlist', () => {
     expect(lines[1]!.wordTimes![2]!).toBeCloseTo(13 + 4 / 3, 5)
   })
 
-  test('costruisce il brano da playlist con audio YouTube e testi sincronizzati', () => {
+  test('costruisce il brano da playlist con anteprima Apple e testo LRCLIB', () => {
     const base = {
-      video: { id: 'dQw4w9WgXcQ', title: 'Estate', artist: 'Artista', durationSec: 120 },
+      track: { id: 'dQw4w9WgXcQ', title: 'Estate', artist: 'Artista' },
+      apple: { previewUrl: 'https://audio-ssl.itunes.apple.com/estate.m4a', artwork: 'https://is1-ssl.mzstatic.com/estate.jpg' },
       lyrics: { syncedLyrics, plainLyrics },
       playlistId: 'pl1',
       playlistName: 'Playlist test',
       settings: { answerMinChars: 3, answerMaxChars: 10 },
-      listenSeconds: 10,
     }
     const song = buildPlaylistSong(base)
     expect(song).not.toBeNull()
     expect(song!.themeId).toBe('playlist:pl1')
     expect(song!.themeName).toBe('Playlist test')
     expect(song!.youtubeId).toBe('dQw4w9WgXcQ')
-    expect(song!.previewUrl).toBeUndefined()
+    expect(song!.previewUrl).toBe(base.apple.previewUrl)
     expect(song!.previewStart).toBe(0)
-    expect(song!.start).toBe(24.75)
-    expect(song!.artwork).toContain('i.ytimg.com')
-    expect(song!.lyricTimings!.length).toBe(tokenizeWords(song!.lyric).length)
-    expect(buildPlaylistSong({ ...base, video: { ...base.video, id: 'corto' } })).toBeNull()
+    expect(song!.start).toBe(0)
+    expect(song!.artwork).toBe(base.apple.artwork)
+    expect(song!.lyricTimings).toBeUndefined()
+    expect(song!.lyric).toBe('E camminiamo insieme verso il mare')
+    expect(song!.guessLyric).toBe('E il vento ___ forte sulla pelle')
+    expect(song!.answer).toBe('soffia')
+    expect(buildPlaylistSong({ ...base, track: { ...base.track, id: 'corto' } })).toBeNull()
+    expect(buildPlaylistSong({ ...base, apple: { previewUrl: '' } })).toBeNull()
     expect(buildPlaylistSong({ ...base, lyrics: {} })).toBeNull()
+  })
+
+  test('la chiave YouTube nella configurazione viene ripulita e validata', () => {
+    const key = ` AIza${'A'.repeat(35)} `
+    const cfg = coerceConfig({ ...DEFAULT_CONFIG, youtubeApiKey: key })
+    expect(cfg.youtubeApiKey).toBe(key.trim())
+    expect(validateConfig(cfg)).toEqual([])
+    const bad = coerceConfig({ ...DEFAULT_CONFIG, youtubeApiKey: 'AQ.test' })
+    expect(validateConfig(bad).some((error) => error.includes('AIza'))).toBe(true)
   })
 })
