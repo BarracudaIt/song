@@ -650,6 +650,50 @@ export function buildPlaylistSong(params: {
   return song
 }
 
+/**
+ * Costruisce un brano da playlist con tempi parola per parola ricavati da Whisper
+ * sull'anteprima Apple. Il testo viene dal trascritto (corretto con LRCLIB se
+ * possibile); i tempi sono relativi all'anteprima.
+ */
+export function buildPlaylistWhisperSong(params: {
+  track: PlaylistTrack
+  apple: AppleTrackMatch
+  lines: TimedLine[]
+  playlistId: string
+  playlistName: string
+  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
+  listenSeconds: number
+}): DailySong | null {
+  const { track, apple, lines, playlistId, playlistName, settings, listenSeconds } = params
+  if (!/^[A-Za-z0-9_-]{11}$/.test(track.id)) return null
+  if (!apple.previewUrl || !/^https?:\/\//i.test(apple.previewUrl)) return null
+  const title = track.title.trim().slice(0, 120)
+  const artist = track.artist.trim().slice(0, 120)
+  if (!title || !artist) return null
+  const round = pickTimedRound(lines, listenSeconds, settings)
+  if (!round) return null
+  const artwork = apple.artwork ?? track.cover
+  const song: DailySong = {
+    id: `pl-${playlistId}-${track.id}`.slice(0, 80),
+    themeId: `playlist:${playlistId}`,
+    title,
+    artist,
+    youtubeId: track.id,
+    start: round.start,
+    lyric: round.lyric.slice(0, 480),
+    lyricTimings: round.timings,
+    guessLyric: round.guessLyric.slice(0, 240),
+    answer: round.answer.slice(0, 30),
+    accepted: [],
+    enabled: true,
+    previewUrl: apple.previewUrl,
+    previewStart: 0,
+    themeName: playlistName.slice(0, 50),
+  }
+  if (artwork && /^https?:\/\//i.test(artwork)) song.artwork = artwork
+  return song
+}
+
 export function buildPlaylistTimedSong(params: {
   video: PlaylistVideo
   lyrics: PlaylistLyrics

@@ -88,6 +88,7 @@ export function PlaylistSection({
         playlistId: playlist.id,
         playlistName: playlist.name,
         settings: config.settings,
+        listenSeconds: config.settings.listenSeconds,
         signal: controller.signal,
         onProgress: (found, total, processed) =>
           setLoading((current) =>
