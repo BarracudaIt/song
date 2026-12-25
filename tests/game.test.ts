@@ -750,6 +750,16 @@ describe('playlist', () => {
     expect(words[1]!.start).toBe(2)
     expect(words[2]!.start).toBe(2.4)
     expect(words[2]!.end).toBeCloseTo(3.1, 5)
+    // Le ripetizioni ossessive di Whisper (stessa parola, stesso tempo) si scartano.
+    const noisy = whisperWordsFromOutput({
+      chunks: [
+        { text: ' Yeah', timestamp: [10, 10.2] },
+        { text: ' yeah', timestamp: [10.02, 10.2] },
+        { text: ' yeah', timestamp: [10.1, 10.2] },
+        { text: ' yeah', timestamp: [10.5, 10.8] },
+      ],
+    })
+    expect(noisy.map((word) => `${word.text}@${word.start}`)).toEqual(['Yeah@10', 'yeah@10.5'])
   })
 
   test('allinea Whisper al testo LRCLIB e sceglie la finestra di ascolto', () => {
@@ -825,12 +835,36 @@ describe('playlist', () => {
     expect(song!.lyricTimings!.length).toBe(tokenizeWords(song!.lyric).length)
     expect(song!.guessLyric).toBe('Never gonna say ___')
     expect(song!.answer).toBe('goodbye')
-    expect(buildPlaylistSyncedSong({ ...base, lyrics: null })).toBeNull()
     // Senza LRCLIB usa le righe ricavate da Whisper.
-    const whisperOnly = buildPlaylistSyncedSong({ ...base, lyrics: null, listenSeconds: 3 })
+    const whisperOnly = buildPlaylistSyncedSong({ ...base, lyrics: null })
     expect(whisperOnly).not.toBeNull()
+    expect(whisperOnly!.lyric).toBe(
+      'You are never gonna let you down Never\nGonna run around and deserve you',
+    )
     expect(whisperOnly!.lyricTimings!.length).toBe(tokenizeWords(whisperOnly!.lyric).length)
+    expect(whisperOnly!.lyricTimings![0]).toBe(0.25)
     expect(whisperOnly!.guessLyric).toBe('Never gonna make you ___')
     expect(whisperOnly!.answer).toBe('cry')
+    // Con un ascolto più corto il round parte dalla riga successiva.
+    const shorter = buildPlaylistSyncedSong({ ...base, lyrics: null, listenSeconds: 3 })
+    expect(shorter).not.toBeNull()
+    expect(shorter!.lyric).toBe('Gonna run around and deserve you')
+    expect(shorter!.guessLyric).toBe('Never gonna make you ___')
+    expect(shorter!.answer).toBe('cry')
+    // Se il testo semplice non corrisponde all'anteprima, si usa quello con i tempi.
+    const syncedLyrics = [
+      '[00:01.20] Never gonna let you down',
+      '[00:03.40] Never gonna run around and desert you',
+      '[00:06.90] Never gonna make you cry',
+      '[00:09.10] Never gonna say goodbye',
+    ].join('\n')
+    const otherPlain = 'Another song entirely\nDifferent words here\nNothing matches at all\nNot this recording'
+    const fallback = buildPlaylistSyncedSong({
+      ...base,
+      lyrics: { plainLyrics: otherPlain, syncedLyrics },
+    })
+    expect(fallback).not.toBeNull()
+    expect(fallback!.lyric).toBe(lines.slice(0, 3).join('\n'))
+    expect(fallback!.answer).toBe('goodbye')
   })
 })

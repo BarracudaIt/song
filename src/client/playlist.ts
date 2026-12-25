@@ -339,8 +339,31 @@ async function fetchVideoDurations(
   return durations
 }
 
+// iTunes e LRCLIB hanno limiti di richieste: si distanziano gli inizi e, dopo un
+// rifiuto (429/403), si aspetta un po' prima di riprovare.
+let apiQueue: Promise<void> = Promise.resolve()
+let apiLastAt = 0
+let apiCooldownUntil = 0
+const API_GAP_MS = 400
+
+function apiSlot(): Promise<void> {
+  const next = apiQueue.then(async () => {
+    const wait = Math.max(apiLastAt + API_GAP_MS, apiCooldownUntil) - Date.now()
+    if (wait > 0) await new Promise<void>((resolve) => globalThis.setTimeout(resolve, wait))
+    apiLastAt = Date.now()
+  })
+  apiQueue = next.catch(() => {})
+  return next
+}
+
+function slowDownApis(ms: number) {
+  apiCooldownUntil = Math.max(apiCooldownUntil, Date.now() + ms)
+}
+
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (signal?.aborted) return null
+    await apiSlot()
     if (signal?.aborted) return null
     const controller = new AbortController()
     const timer = globalThis.setTimeout(() => controller.abort(), 9000)
@@ -349,10 +372,17 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null
     let retry = false
     try {
       const response = await fetch(url, { signal: controller.signal })
-      if (response.ok) return (await response.json()) as T
-      // Rate limit o errore temporaneo del servizio: si riprova tra poco.
-      retry = response.status === 429 || response.status >= 500
-      if (!retry) return null
+      if (response.ok) {
+        try {
+          return (await response.json()) as T
+        } catch {
+          retry = true
+        }
+      } else {
+        // Rate limit o errore temporaneo del servizio: si riprova tra poco.
+        retry = response.status === 429 || response.status === 403 || response.status >= 500
+        if (!retry) return null
+      }
     } catch {
       if (signal?.aborted) return null
       retry = true
@@ -361,34 +391,10 @@ async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null
       signal?.removeEventListener('abort', onAbort)
     }
     if (!retry) return null
-    await new Promise<void>((resolve) => {
-      const wait = globalThis.setTimeout(resolve, 600 * (attempt + 1))
-      signal?.addEventListener(
-        'abort',
-        () => {
-          globalThis.clearTimeout(wait)
-          resolve()
-        },
-        { once: true },
-      )
-    })
+    slowDownApis(1000)
+    await waitWithAbort(700 * 2 ** attempt, signal)
   }
   return null
-}
-
-// iTunes Search API regge poche richieste ravvicinate: si distanziano gli inizi e si riprova.
-let appleQueue: Promise<void> = Promise.resolve()
-let appleLastAt = 0
-let appleGapMs = 220
-
-function appleSlot(): Promise<void> {
-  const next = appleQueue.then(async () => {
-    const wait = appleLastAt + appleGapMs - Date.now()
-    if (wait > 0) await new Promise<void>((resolve) => globalThis.setTimeout(resolve, wait))
-    appleLastAt = Date.now()
-  })
-  appleQueue = next.catch(() => {})
-  return next
 }
 
 function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
@@ -412,7 +418,7 @@ function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
 async function fetchAppleJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
   for (let attempt = 0; attempt < 8; attempt++) {
     if (signal?.aborted) return null
-    await appleSlot()
+    await apiSlot()
     if (signal?.aborted) return null
     const controller = new AbortController()
     const timer = globalThis.setTimeout(() => controller.abort(), 9000)
@@ -426,19 +432,19 @@ async function fetchAppleJson<T>(url: string, signal?: AbortSignal): Promise<T |
           return (await response.json()) as T
         } catch {
           // Risposta vuota o troncata (limite di richieste): si riprova più tardi.
-          appleGapMs = Math.min(2500, appleGapMs + 300)
-          retryAfter = 3000 * 2 ** Math.min(attempt, 4)
+          slowDownApis(2000)
+          retryAfter = 2000 * 2 ** Math.min(attempt, 3)
         }
       } else if (response.status === 429 || response.status === 403 || response.status >= 500) {
-        // Limite di richieste di iTunes: si allunga l'attesa e si rallenta il ritmo.
-        appleGapMs = Math.min(2500, appleGapMs + 300)
-        retryAfter = 3000 * 2 ** Math.min(attempt, 4)
+        // Limite di richieste di iTunes: si aspetta e si rallenta il ritmo.
+        slowDownApis(2000)
+        retryAfter = 2000 * 2 ** Math.min(attempt, 3)
       } else {
         return null
       }
     } catch {
       if (signal?.aborted) return null
-      retryAfter = 3000 * 2 ** Math.min(attempt, 4)
+      retryAfter = 2000 * 2 ** Math.min(attempt, 3)
     } finally {
       globalThis.clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
@@ -929,6 +935,21 @@ export async function loadPlaylistSongs(params: {
   }
   await Promise.all(Array.from({ length: Math.min(SEARCH_CONCURRENCY, total) }, () => searchWorker()))
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+
+  // Secondo tentativo per i testi non trovati (limite di richieste di LRCLIB):
+  // un brano alla volta, con la pausa della coda.
+  for (let index = 0; index < total; index++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    const entry = prepared[index]
+    if (!entry || entry.lyrics) continue
+    const lyrics = await fetchLyrics(
+      entry.artist,
+      entry.title,
+      entry.apple.trackTimeMillis ? entry.apple.trackTimeMillis / 1000 : durations.get(entry.item.id),
+      signal,
+    )
+    if (lyrics && !signal?.aborted) entry.lyrics = lyrics
+  }
 
   // Fase 2: sincronia parola per parola con Whisper, un brano alla volta.
   const results: (DailySong | null)[] = new Array(total).fill(null)
