@@ -28,9 +28,12 @@ export function PlaylistSection({
   const [searchError, setSearchError] = useState<string | null>(null)
   const [loading, setLoading] = useState<{
     playlist: string
+    stage: 'tracks' | 'search' | 'model' | 'sync'
     found: number
     total: number
     processed: number
+    synced: number
+    modelProgress?: number
   } | null>(null)
   const [playError, setPlayError] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -81,7 +84,14 @@ export function PlaylistSection({
     const controller = new AbortController()
     abortRef.current = controller
     setPlayError(null)
-    setLoading({ playlist: playlist.name, found: 0, total: playlist.tracks, processed: 0 })
+    setLoading({
+      playlist: playlist.name,
+      stage: 'tracks',
+      found: 0,
+      total: playlist.tracks,
+      processed: 0,
+      synced: 0,
+    })
     try {
       const songs = await loadPlaylistSongs({
         key: apiKey,
@@ -90,17 +100,16 @@ export function PlaylistSection({
         settings: config.settings,
         listenSeconds: config.settings.listenSeconds,
         signal: controller.signal,
-        onProgress: (found, total, processed) =>
-          setLoading((current) =>
-            current
-              ? {
-                  ...current,
-                  found,
-                  total: total || current.total,
-                  processed: processed ?? 0,
-                }
-              : { playlist: playlist.name, found, total, processed: processed ?? 0 },
-          ),
+        onProgress: (progress) =>
+          setLoading((current) => ({
+            playlist: current?.playlist ?? playlist.name,
+            stage: progress.stage,
+            found: progress.found,
+            total: progress.total || current?.total || 0,
+            processed: progress.processed,
+            synced: progress.synced,
+            modelProgress: progress.modelProgress,
+          })),
       })
       if (controller.signal.aborted) return
       if (songs.length === 0) {
@@ -225,9 +234,13 @@ export function PlaylistSection({
             {loading && (
               <p className="playlist-progress" role="status">
                 <span className="spinner" />{' '}
-                {loading.total > 0
-                  ? `Analizzo «${loading.playlist}»: ${loading.processed} di ${loading.total} brani controllati, ${loading.found} giocabili...`
-                  : `Leggo i brani di «${loading.playlist}»...`}
+                {loading.stage === 'model'
+                  ? `Scarico il modello vocale per sincronizzare il testo (una volta sola, circa 220 MB): ${Math.round((loading.modelProgress ?? 0) * 100)}%...`
+                  : loading.stage === 'sync'
+                    ? `Sincronizzo il testo: ${loading.processed} di ${loading.total} brani, ${loading.synced} con parole sincronizzate...`
+                    : loading.stage === 'search' && loading.total > 0
+                      ? `Cerco audio e testi: ${loading.processed} di ${loading.total} brani, ${loading.found} trovati...`
+                      : `Leggo i brani di «${loading.playlist}»...`}
               </p>
             )}
             <p className="playlist-hint">

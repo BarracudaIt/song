@@ -1,14 +1,13 @@
 import {
   buildPlaylistSong,
-  buildPlaylistWhisperSong,
-  isUsableLyricLine,
-  normalizeForMatch,
+  buildPlaylistSyncedSong,
   parseVideoTitle,
+  parseYouTubeDuration,
   primaryArtist,
+  normalizeForMatch,
 } from '../shared/playlist'
-import type { TimedLine } from '../shared/playlist'
+import type { PlaylistLyrics, WhisperWord } from '../shared/playlist'
 import type { DailySong, GameSettings } from '../shared/types'
-import type { AppleTrackMatch, PlaylistLyrics, PlaylistTrack } from '../shared/playlist'
 
 const API_BASE = 'https://www.googleapis.com/youtube/v3'
 
@@ -19,6 +18,24 @@ export type PlaylistSummary = {
   tracks: number
   image?: string
 }
+
+/** Avanzamento del caricamento di una playlist, per la UI. */
+export type PlaylistProgress = {
+  stage: 'tracks' | 'search' | 'model' | 'sync'
+  total: number
+  processed: number
+  found: number
+  synced: number
+  modelProgress?: number
+  current?: string
+}
+
+/** Trascrive l'anteprima e restituisce le parole con i tempi. Iniettabile per i test. */
+export type PlaylistTranscriber = (
+  previewUrl: string,
+  signal?: AbortSignal,
+  onModelProgress?: (ratio: number) => void,
+) => Promise<WhisperWord[] | null>
 
 /**
  * Ripulisce la chiave incollata: toglie spazi, a capo, caratteri invisibili e apici.
@@ -239,10 +256,10 @@ export async function searchYouTubePlaylists(
   return items
 }
 
-type RawPlaylistItem = { id: string; title: string; channelTitle: string }
+export type RawPlaylistItem = { id: string; title: string; channelTitle: string }
 
 /** Legge tutti i video di una playlist pubblica, pagina per pagina. */
-async function fetchAllPlaylistItems(
+export async function fetchAllPlaylistItems(
   key: string,
   playlistId: string,
   signal?: AbortSignal,
@@ -296,256 +313,542 @@ async function fetchAllPlaylistItems(
   return items
 }
 
+/** Durata in secondi dei video della playlist (per scegliere l'anteprima giusta). */
+async function fetchVideoDurations(
+  key: string,
+  ids: string[],
+  signal?: AbortSignal,
+): Promise<Map<string, number>> {
+  const durations = new Map<string, number>()
+  for (let start = 0; start < ids.length; start += 50) {
+    const batch = ids.slice(start, start + 50)
+    try {
+      const data = await youtubeGet<{
+        items?: { id?: unknown; contentDetails?: { duration?: unknown } }[]
+      }>('videos', { part: 'contentDetails', id: batch.join(',') }, key, signal)
+      for (const row of data.items ?? []) {
+        if (typeof row.id !== 'string' || typeof row.contentDetails?.duration !== 'string') continue
+        const seconds = parseYouTubeDuration(row.contentDetails.duration)
+        if (seconds !== undefined) durations.set(row.id, seconds)
+      }
+    } catch (error) {
+      if (signal?.aborted) throw error
+      // Senza durate si prosegue lo stesso.
+    }
+  }
+  return durations
+}
+
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
-  const controller = new AbortController()
-  const timer = window.setTimeout(() => controller.abort(), 9000)
-  const onAbort = () => controller.abort()
-  signal?.addEventListener('abort', onAbort, { once: true })
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (signal?.aborted) return null
+    const controller = new AbortController()
+    const timer = globalThis.setTimeout(() => controller.abort(), 9000)
+    const onAbort = () => controller.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    let retry = false
+    try {
+      const response = await fetch(url, { signal: controller.signal })
+      if (response.ok) return (await response.json()) as T
+      // Rate limit o errore temporaneo del servizio: si riprova tra poco.
+      retry = response.status === 429 || response.status >= 500
+      if (!retry) return null
+    } catch {
+      if (signal?.aborted) return null
+      retry = true
+    } finally {
+      globalThis.clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    if (!retry) return null
+    await new Promise<void>((resolve) => {
+      const wait = globalThis.setTimeout(resolve, 600 * (attempt + 1))
+      signal?.addEventListener(
+        'abort',
+        () => {
+          globalThis.clearTimeout(wait)
+          resolve()
+        },
+        { once: true },
+      )
+    })
+  }
+  return null
+}
+
+// iTunes Search API regge poche richieste ravvicinate: si distanziano gli inizi e si riprova.
+let appleQueue: Promise<void> = Promise.resolve()
+let appleLastAt = 0
+let appleGapMs = 220
+
+function appleSlot(): Promise<void> {
+  const next = appleQueue.then(async () => {
+    const wait = appleLastAt + appleGapMs - Date.now()
+    if (wait > 0) await new Promise<void>((resolve) => globalThis.setTimeout(resolve, wait))
+    appleLastAt = Date.now()
+  })
+  appleQueue = next.catch(() => {})
+  return next
+}
+
+function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise<void>((resolve) => {
+    if (signal?.aborted) {
+      resolve()
+      return
+    }
+    const timer = globalThis.setTimeout(resolve, ms)
+    signal?.addEventListener(
+      'abort',
+      () => {
+        globalThis.clearTimeout(timer)
+        resolve()
+      },
+      { once: true },
+    )
+  })
+}
+
+async function fetchAppleJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (signal?.aborted) return null
+    await appleSlot()
+    if (signal?.aborted) return null
+    const controller = new AbortController()
+    const timer = globalThis.setTimeout(() => controller.abort(), 9000)
+    const onAbort = () => controller.abort()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    let retryAfter = 0
+    try {
+      const response = await fetch(url, { signal: controller.signal })
+      if (response.ok) {
+        try {
+          return (await response.json()) as T
+        } catch {
+          // Risposta vuota o troncata (limite di richieste): si riprova più tardi.
+          appleGapMs = Math.min(2500, appleGapMs + 300)
+          retryAfter = 3000 * 2 ** Math.min(attempt, 4)
+        }
+      } else if (response.status === 429 || response.status === 403 || response.status >= 500) {
+        // Limite di richieste di iTunes: si allunga l'attesa e si rallenta il ritmo.
+        appleGapMs = Math.min(2500, appleGapMs + 300)
+        retryAfter = 3000 * 2 ** Math.min(attempt, 4)
+      } else {
+        return null
+      }
+    } catch {
+      if (signal?.aborted) return null
+      retryAfter = 3000 * 2 ** Math.min(attempt, 4)
+    } finally {
+      globalThis.clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    if (retryAfter > 0) await waitWithAbort(retryAfter, signal)
+  }
+  return null
+}
+
+// Le corrispondenze iTunes restano in localStorage: ricaricando una playlist
+// (o riprovando dopo un limite di iTunes) non si richiede di nuovo tutto.
+const APPLE_CACHE_KEY = 'lyric-rush:apple-cache:v1'
+type AppleMatch = { previewUrl: string; artwork?: string; trackTimeMillis?: number }
+let appleCache: Record<string, AppleMatch> | null = null
+
+function getAppleCache(): Record<string, AppleMatch> {
+  if (appleCache) return appleCache
   try {
-    const response = await fetch(url, { signal: controller.signal })
-    if (!response.ok) return null
-    return (await response.json()) as T
+    const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(APPLE_CACHE_KEY) : null
+    const parsed = raw ? (JSON.parse(raw) as unknown) : null
+    appleCache =
+      parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, AppleMatch>)
+        : {}
   } catch {
-    return null
-  } finally {
-    window.clearTimeout(timer)
-    signal?.removeEventListener('abort', onAbort)
+    appleCache = {}
+  }
+  return appleCache
+}
+
+function appleCacheKey(artist: string, title: string, durationSec?: number): string {
+  return `${normalizeForMatch(artist)}|${normalizeForMatch(title)}|${durationSec ?? ''}`
+}
+
+function saveAppleMatch(key: string, match: AppleMatch) {
+  const cache = getAppleCache()
+  cache[key] = match
+  try {
+    if (typeof localStorage === 'undefined') return
+    const keys = Object.keys(cache)
+    if (keys.length > 600) {
+      for (const old of keys.slice(0, keys.length - 500)) delete cache[old]
+    }
+    localStorage.setItem(APPLE_CACHE_KEY, JSON.stringify(cache))
+  } catch {
+    // Spazio finito o localStorage non disponibile: si prosegue senza cache.
   }
 }
 
 const VERSION_HINT =
-  /\b(remix|live|acoustic|instrumental|karaoke|cover|tribute|sped up|slowed|reverb|nightcore|edit|demo|version|remaster(ed)?)\b/i
+  /\b(remix|live|acoustic|instrumental|karaoke|cover|tribute|sped up|slowed|reverb|nightcore|demo)\b/i
+
+/** Somiglianza del titolo: 60 se uguale, 25 se contiene quello giusto, 15 se è una sua parte. */
+function titleMatchScore(candidate: string, target: string): number {
+  if (!candidate || !target) return 0
+  if (candidate === target) return 60
+  if (
+    candidate.startsWith(`${target} `) ||
+    candidate.endsWith(` ${target}`) ||
+    candidate.includes(` ${target} `)
+  ) {
+    return 25
+  }
+  if (target.startsWith(`${candidate} `) && candidate.length >= 4) return 20
+  if (target.includes(` ${candidate} `) && candidate.length >= Math.max(4, Math.floor(target.length * 0.6))) {
+    return 15
+  }
+  return 0
+}
+
+function artistMatch(candidate: string, target: string): boolean {
+  if (!target) return true
+  if (!candidate) return false
+  return candidate === target || candidate.includes(target) || target.includes(candidate)
+}
 
 /**
  * Cerca il brano su iTunes per avere l'anteprima audio ufficiale e la copertina.
- * È lo stesso metodo usato dai brani del catalogo.
+ * È lo stesso metodo usato dai brani del catalogo. Prova più ricerche e usa la
+ * durata del video per scegliere il risultato giusto.
  */
-async function fetchAppleTrack(
+export async function fetchAppleTrack(
   artist: string,
   title: string,
-  durationMs: number | undefined,
+  durationSec: number | undefined,
   signal?: AbortSignal,
-): Promise<AppleTrackMatch | null> {
-  const query = `${primaryArtist(artist)} ${title}`
-  const data = await fetchJson<{ results?: unknown[] }>(
-    `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=10&media=music`,
-    signal,
-  )
-  if (!data || !Array.isArray(data.results)) return null
+): Promise<{ previewUrl: string; artwork?: string; trackTimeMillis?: number } | null> {
+  const primary = primaryArtist(artist)
   const targetTitle = normalizeForMatch(title)
-  const targetArtist = normalizeForMatch(primaryArtist(artist))
-  let best: { score: number; match: AppleTrackMatch } | null = null
-  for (const entry of data.results) {
-    if (!entry || typeof entry !== 'object') continue
-    const r = entry as {
-      trackName?: unknown
-      artistName?: unknown
-      previewUrl?: unknown
-      artworkUrl100?: unknown
-      trackTimeMillis?: unknown
-    }
-    if (typeof r.previewUrl !== 'string' || !/^https?:\/\//i.test(r.previewUrl)) continue
-    if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
-    const name = normalizeForMatch(r.trackName)
-    const by = normalizeForMatch(r.artistName)
-    let score = 0
-    if (name === targetTitle) score += 50
-    else if (name.includes(targetTitle) || targetTitle.includes(name)) score += 20
-    else continue
-    if (by.includes(targetArtist) || targetArtist.includes(by)) score += 25
-    else continue
-    if (r.trackName !== title && VERSION_HINT.test(r.trackName)) score -= 20
-    if (typeof r.trackTimeMillis === 'number' && durationMs && durationMs > 0) {
-      const diff = Math.abs(r.trackTimeMillis - durationMs) / 1000
-      if (diff <= 4) score += 10
-      else if (diff > 25) score -= 10
-    }
-    if (!best || score > best.score) {
-      const artwork =
-        typeof r.artworkUrl100 === 'string'
-          ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.')
-          : undefined
-      best = {
-        score,
-        match: {
-          previewUrl: r.previewUrl,
-          artwork,
-          trackTimeMillis: typeof r.trackTimeMillis === 'number' ? r.trackTimeMillis : undefined,
-        },
+  const targetArtist = normalizeForMatch(primary)
+  if (!targetTitle) return null
+  const queries: string[] = []
+  if (primary && title) queries.push(`${primary} ${title}`)
+  if (title) queries.push(title)
+  let best: {
+    score: number
+    match: { previewUrl: string; artwork?: string; trackTimeMillis?: number }
+  } | null = null
+  for (const query of queries) {
+    const data = await fetchAppleJson<{ results?: unknown[] }>(
+      `https://itunes.apple.com/search?term=${encodeURIComponent(query)}&entity=song&limit=25&media=music`,
+      signal,
+    )
+    if (!data || !Array.isArray(data.results)) continue
+    for (const entry of data.results) {
+      if (!entry || typeof entry !== 'object') continue
+      const r = entry as {
+        trackName?: unknown
+        artistName?: unknown
+        previewUrl?: unknown
+        artworkUrl100?: unknown
+        trackTimeMillis?: unknown
+      }
+      if (typeof r.previewUrl !== 'string' || !/^https?:\/\//i.test(r.previewUrl)) continue
+      if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
+      const name = normalizeForMatch(r.trackName)
+      const by = normalizeForMatch(r.artistName)
+      const titleScore = titleMatchScore(name, targetTitle)
+      if (titleScore === 0) continue
+      const artistOk = artistMatch(by, targetArtist)
+      const durationMs = typeof r.trackTimeMillis === 'number' ? r.trackTimeMillis : undefined
+      let diff: number | undefined
+      if (durationMs && durationSec && durationSec > 0) diff = Math.abs(durationMs / 1000 - durationSec)
+      if (!artistOk) {
+        // Artista diverso: accettiamo solo titolo identico e durata compatibile.
+        if (titleScore < 60) continue
+        if (diff !== undefined && diff > 12) continue
+      }
+      let score = titleScore
+      if (targetArtist && artistOk) score += 30
+      if (!artistOk) score -= 15
+      if (r.trackName !== title && VERSION_HINT.test(r.trackName) && !VERSION_HINT.test(title)) score -= 20
+      if (diff !== undefined) {
+        if (diff <= 3) score += 20
+        else if (diff <= 10) score += 12
+        else if (diff <= 25) score += 4
+        else if (diff > 60) score -= 15
+      }
+      if (score < 45) continue
+      if (!best || score > best.score) {
+        const artwork =
+          typeof r.artworkUrl100 === 'string'
+            ? r.artworkUrl100.replace(/\/\d+x\d+bb\./, '/600x600bb.')
+            : undefined
+        best = {
+          score,
+          match: { previewUrl: r.previewUrl, artwork, trackTimeMillis: durationMs },
+        }
       }
     }
+    if (best && best.score >= 60) break
   }
   return best?.match ?? null
 }
 
 /**
  * Cerca il testo su LRCLIB. Accetta testi con tempi o in testo semplice, ma solo
- * con titolo, artista e durata vicini a quelli del brano.
+ * con titolo, artista e durata vicini a quelli del brano. Prova più ricerche.
  */
-async function fetchLyrics(
+export async function fetchLyrics(
   artist: string,
   title: string,
-  durationMs: number | undefined,
+  durationSec: number | undefined,
   signal?: AbortSignal,
 ): Promise<PlaylistLyrics | null> {
-  const params = new URLSearchParams({ track_name: title, artist_name: primaryArtist(artist) })
-  const data = await fetchJson<unknown>(`https://lrclib.net/api/search?${params.toString()}`, signal)
-  if (!Array.isArray(data)) return null
+  const primary = primaryArtist(artist)
   const targetTitle = normalizeForMatch(title)
-  const targetArtist = normalizeForMatch(primaryArtist(artist))
+  const targetArtist = normalizeForMatch(primary)
+  if (!targetTitle) return null
+  const queries: URLSearchParams[] = []
+  if (title && primary) queries.push(new URLSearchParams({ track_name: title, artist_name: primary }))
+  if (title && primary) queries.push(new URLSearchParams({ q: `${primary} ${title}` }))
+  if (title) queries.push(new URLSearchParams({ q: title }))
   let best: { score: number; lyrics: PlaylistLyrics } | null = null
-  for (const entry of data) {
-    if (!entry || typeof entry !== 'object') continue
-    const r = entry as {
-      trackName?: unknown
-      artistName?: unknown
-      syncedLyrics?: unknown
-      plainLyrics?: unknown
-      instrumental?: unknown
-      duration?: unknown
+  for (const params of queries) {
+    const data = await fetchJson<unknown>(`https://lrclib.net/api/search?${params.toString()}`, signal)
+    if (!Array.isArray(data)) continue
+    for (const entry of data) {
+      if (!entry || typeof entry !== 'object') continue
+      const r = entry as {
+        trackName?: unknown
+        artistName?: unknown
+        syncedLyrics?: unknown
+        plainLyrics?: unknown
+        instrumental?: unknown
+        duration?: unknown
+      }
+      if (r.instrumental === true) continue
+      if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
+      const synced = typeof r.syncedLyrics === 'string' && r.syncedLyrics.trim() ? r.syncedLyrics : null
+      const plain = typeof r.plainLyrics === 'string' && r.plainLyrics.trim() ? r.plainLyrics : null
+      if (!synced && !plain) continue
+      const name = normalizeForMatch(r.trackName)
+      const by = normalizeForMatch(r.artistName)
+      const titleScore = titleMatchScore(name, targetTitle)
+      if (titleScore === 0) continue
+      const artistOk = artistMatch(by, targetArtist)
+      let diff: number | undefined
+      if (typeof r.duration === 'number' && durationSec && durationSec > 0) {
+        diff = Math.abs(r.duration - durationSec)
+      }
+      if (!artistOk) {
+        if (titleScore < 60) continue
+        if (diff !== undefined && diff > 12) continue
+      }
+      let score = titleScore
+      if (targetArtist && artistOk) score += 25
+      if (!artistOk) score -= 10
+      if (synced) score += 10
+      if (diff !== undefined) {
+        if (diff <= 3) score += 15
+        else if (diff <= 10) score += 8
+        else if (diff > 40) score -= 10
+      }
+      if (VERSION_HINT.test(r.trackName) && !VERSION_HINT.test(title)) score -= 10
+      if (score < 45) continue
+      if (!best || score > best.score) {
+        best = { score, lyrics: { syncedLyrics: synced, plainLyrics: plain } }
+      }
     }
-    if (r.instrumental === true) continue
-    if (typeof r.trackName !== 'string' || typeof r.artistName !== 'string') continue
-    const synced = typeof r.syncedLyrics === 'string' && r.syncedLyrics.trim() ? r.syncedLyrics : null
-    const plain = typeof r.plainLyrics === 'string' && r.plainLyrics.trim() ? r.plainLyrics : null
-    if (!synced && !plain) continue
-    const name = normalizeForMatch(r.trackName)
-    const by = normalizeForMatch(r.artistName)
-    let score = 0
-    if (name === targetTitle) score += 40
-    else if (name.includes(targetTitle) || targetTitle.includes(name)) score += 15
-    else continue
-    if (by.includes(targetArtist) || targetArtist.includes(by)) score += 20
-    else continue
-    if (synced) score += 10
-    if (typeof r.duration === 'number' && durationMs) {
-      const diff = Math.abs(r.duration - durationMs / 1000)
-      if (diff <= 5) score += 10
-      else if (diff > 25) score -= 10
-    }
-    if (VERSION_HINT.test(r.trackName) && !VERSION_HINT.test(title)) score -= 10
-    if (!best || score > best.score) {
-      best = { score, lyrics: { syncedLyrics: synced, plainLyrics: plain } }
-    }
+    if (best && best.score >= 60) break
   }
   return best?.lyrics ?? null
 }
 
-// Modello Whisper piccolo e multilingua, scaricato al primo uso.
-let transcriberPromise: Promise<any> | null = null
-async function getTranscriber(): Promise<any> {
-  if (!transcriberPromise) {
-    transcriberPromise = (async () => {
-      const { pipeline } = await import('@huggingface/transformers')
-      // La revisione "output_attentions" serve per avere i tempi parola per parola.
-      return pipeline('automatic-speech-recognition', 'Xenova/whisper-tiny', {
-        revision: 'output_attentions',
+// ---------- Anteprima: decodifica audio nel browser e Whisper in un worker ----------
+
+type WorkerProgress = { type: 'progress'; file?: unknown; loaded?: unknown; total?: unknown }
+type WorkerReady = { type: 'ready' }
+type WorkerResult = { type: 'result'; id?: unknown; words?: unknown; error?: unknown }
+
+let whisperWorker: Worker | null = null
+let whisperWorkerFailed = false
+let whisperRequestId = 1
+const whisperPending = new Map<number, (words: WhisperWord[] | null) => void>()
+const modelFileProgress = new Map<string, { loaded: number; total: number }>()
+let modelProgressListener: ((ratio: number) => void) | null = null
+
+function reportModelProgress() {
+  if (!modelProgressListener) return
+  let loaded = 0
+  let total = 0
+  for (const file of modelFileProgress.values()) {
+    loaded += Math.min(file.loaded, file.total)
+    total += file.total
+  }
+  if (total > 0) modelProgressListener(Math.min(1, loaded / total))
+}
+
+function handleWorkerMessage(message: WorkerProgress | WorkerReady | WorkerResult) {
+  if (!message || typeof message !== 'object') return
+  if (message.type === 'progress') {
+    if (typeof message.loaded === 'number' && typeof message.total === 'number' && message.total > 0) {
+      modelFileProgress.set(typeof message.file === 'string' ? message.file : 'model', {
+        loaded: message.loaded,
+        total: message.total,
       })
-    })()
+      reportModelProgress()
+    }
+    return
   }
-  return transcriberPromise
-}
-
-function normalizeToken(value: string): string {
-  return value
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/[^a-z0-9']+/g, ' ')
-    .trim()
-}
-
-function bestLyricMatch(text: string, candidates: string[]): string | null {
-  const tokens = new Set(normalizeToken(text).split(/\s+/).filter(Boolean))
-  if (tokens.size === 0) return null
-  let best: { score: number; value: string } | null = null
-  for (const candidate of candidates) {
-    const candTokens = new Set(normalizeToken(candidate).split(/\s+/).filter(Boolean))
-    if (candTokens.size === 0) continue
-    let common = 0
-    for (const token of tokens) if (candTokens.has(token)) common++
-    const score = common / Math.max(tokens.size, candTokens.size)
-    if (score >= 0.45 && (!best || score > best.score)) best = { score, value: candidate }
+  if (message.type === 'ready') {
+    modelProgressListener?.(1)
+    return
   }
-  return best?.value ?? null
+  if (message.type === 'result' && typeof message.id === 'number') {
+    const resolve = whisperPending.get(message.id)
+    whisperPending.delete(message.id)
+    if (!resolve) return
+    if (typeof message.error === 'string') {
+      console.warn('Whisper non ha prodotto una trascrizione utilizzabile:', message.error)
+      resolve(null)
+      return
+    }
+    resolve(Array.isArray(message.words) ? (message.words as WhisperWord[]) : null)
+  }
 }
 
-/**
- * Trascrive l'anteprima Apple con Whisper e restituisce righe con tempi
- * relativi all'anteprima. Corregge il testo con le righe LRCLIB quando possibile.
- */
-export async function transcribePreview(
+function getWhisperWorker(): Worker | null {
+  if (whisperWorker) return whisperWorker
+  if (whisperWorkerFailed || typeof Worker === 'undefined') return null
+  try {
+    const worker = new Worker(new URL('./whisper.worker.ts', import.meta.url), { type: 'module' })
+    worker.addEventListener('message', (event: MessageEvent) => handleWorkerMessage(event.data))
+    worker.addEventListener('error', () => {
+      whisperWorkerFailed = true
+      whisperWorker = null
+      for (const resolve of whisperPending.values()) resolve(null)
+      whisperPending.clear()
+    })
+    whisperWorker = worker
+  } catch {
+    whisperWorkerFailed = true
+    whisperWorker = null
+  }
+  return whisperWorker
+}
+
+function transcribeAudio(
+  audio: Float32Array,
+  signal: AbortSignal | undefined,
+  onModelProgress: ((ratio: number) => void) | undefined,
+): Promise<WhisperWord[] | null> {
+  if (signal?.aborted) return Promise.resolve(null)
+  const worker = getWhisperWorker()
+  if (!worker) return Promise.resolve(null)
+  if (onModelProgress) modelProgressListener = onModelProgress
+  return new Promise((resolve) => {
+    const id = whisperRequestId++
+    const finish = (words: WhisperWord[] | null) => {
+      whisperPending.delete(id)
+      signal?.removeEventListener('abort', onAbort)
+      resolve(words)
+    }
+    const onAbort = () => finish(null)
+    whisperPending.set(id, finish)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    worker.postMessage({ type: 'transcribe', id, audio }, [audio.buffer])
+  })
+}
+
+/** Decodifica l'anteprima (m4a) in un segnale mono a 16 kHz per Whisper. */
+export async function decodePreviewAudio(
   previewUrl: string,
-  lrclibLines: string[],
   signal?: AbortSignal,
-): Promise<TimedLine[] | null> {
-  if (!previewUrl) return null
+): Promise<Float32Array | null> {
   try {
     const response = await fetch(previewUrl, { signal })
     if (!response.ok) return null
-    const blob = await response.blob()
+    const data = await response.arrayBuffer()
     if (signal?.aborted) return null
-    const transcriber = await getTranscriber()
-    if (signal?.aborted) return null
-    const output = await transcriber(blob, { return_timestamps: 'word', language: null })
-    const chunks = Array.isArray(output?.chunks) ? output.chunks : []
-    if (chunks.length === 0) return null
-
-    // Raggruppa le parole in versi (pausa > 0.5s o troppo lungo).
-    type Line = { text: string; start: number; end: number; wordTimes: number[] }
-    const lines: Line[] = []
-    let current: Line | null = null
-    for (const chunk of chunks) {
-      const word = String(chunk?.text ?? '').trim()
-      if (!word) continue
-      const timestamp = Array.isArray(chunk?.timestamp) ? chunk.timestamp : null
-      if (!timestamp) continue
-      const start = Number(timestamp[0])
-      const end = Number(timestamp[1])
-      if (!Number.isFinite(start) || !Number.isFinite(end)) continue
-      const tokens = word.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? []
-      if (tokens.length === 0) continue
-      if (current && (start - current.end > 0.5 || current.wordTimes.length >= 12)) {
-        lines.push(current)
-        current = null
-      }
-      if (!current) current = { text: '', start, end, wordTimes: [] }
-      current.text = (current.text + ' ' + word).trim()
-      for (const _ of tokens) current.wordTimes.push(start)
-      current.end = Math.max(current.end, end)
+    const scope = window as unknown as {
+      AudioContext?: typeof AudioContext
+      webkitAudioContext?: typeof AudioContext
     }
-    if (current) lines.push(current)
-
-    const out: TimedLine[] = []
-    for (const line of lines) {
-      if (line.wordTimes.length === 0) continue
-      let text = line.text.replace(/\s+/g, ' ').trim()
-      if (!text) continue
-      const corrected = bestLyricMatch(text, lrclibLines)
-      if (corrected) text = corrected
-      if (line.wordTimes.length !== (text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)?.length ?? 0)) {
-        // Interpola i tempi se il conteggio parole non combacia.
-        const tokenCount = text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu)?.length ?? line.wordTimes.length
-        const span = Math.max(0.3, line.end - line.start)
-        line.wordTimes = Array.from({ length: tokenCount }, (_, index) => line.start + (span * index) / Math.max(1, tokenCount))
-      }
-      if (!isUsableLyricLine(text)) continue
-      out.push({ start: line.start, end: line.end, text, wordTimes: line.wordTimes })
+    const Ctx = scope.AudioContext ?? scope.webkitAudioContext
+    if (!Ctx) return null
+    let context: AudioContext
+    try {
+      context = new Ctx({ sampleRate: 16000 })
+    } catch {
+      context = new Ctx()
     }
-    return out.length >= 2 ? out : null
-  } catch (error) {
-    console.warn('Whisper non ha prodotto una trascrizione utilizzabile:', error)
+    try {
+      const buffer = await context.decodeAudioData(data)
+      return mixTo16k(buffer)
+    } finally {
+      try {
+        void context.close()
+      } catch {
+        // ignore
+      }
+    }
+  } catch {
     return null
   }
 }
 
-const CONCURRENCY = 5
+function mixTo16k(buffer: AudioBuffer): Float32Array {
+  const rate = buffer.sampleRate
+  const length = buffer.length
+  const channels = Math.min(2, buffer.numberOfChannels)
+  const mono = new Float32Array(length)
+  for (let channel = 0; channel < channels; channel++) {
+    const data = buffer.getChannelData(channel)
+    for (let index = 0; index < length; index++) mono[index] += data[index]! / channels
+  }
+  const maxSamples = Math.min(length, Math.floor(rate * 30))
+  if (rate === 16000) return mono.slice(0, maxSamples)
+  const ratio = rate / 16000
+  const outLength = Math.max(1, Math.floor(maxSamples / ratio))
+  const out = new Float32Array(outLength)
+  for (let index = 0; index < outLength; index++) {
+    const position = index * ratio
+    const a = Math.floor(position)
+    const b = Math.min(maxSamples - 1, a + 1)
+    const fraction = position - a
+    out[index] = mono[a]! * (1 - fraction) + mono[b]! * fraction
+  }
+  return out
+}
+
+/** Trascrive l'anteprima Apple con Whisper (nel browser) e restituisce le parole con i tempi. */
+async function browserTranscribe(
+  previewUrl: string,
+  signal?: AbortSignal,
+  onModelProgress?: (ratio: number) => void,
+): Promise<WhisperWord[] | null> {
+  const audio = await decodePreviewAudio(previewUrl, signal)
+  if (!audio || audio.length < 16000) return null
+  return transcribeAudio(audio, signal, onModelProgress)
+}
+
+const SEARCH_CONCURRENCY = 4
+
+type PreparedTrack = {
+  item: RawPlaylistItem
+  artist: string
+  title: string
+  apple: { previewUrl: string; artwork?: string; trackTimeMillis?: number }
+  lyrics: PlaylistLyrics | null
+}
 
 /**
  * Prepara i round per tutti i brani di una playlist YouTube:
- * legge l'elenco dei video da YouTube e, per ognuno, cerca l'anteprima audio e
- * la copertina su iTunes e il testo su LRCLIB (come faceva prima la categoria).
- * Restituisce solo i brani giocabili, nell'ordine della playlist.
+ * 1. legge l'elenco dei video da YouTube (solo questo da YouTube);
+ * 2. per ogni video trova anteprima audio/copertina su iTunes e il testo su LRCLIB;
+ * 3. trascrive l'anteprima con Whisper e allinea il testo LRCLIB parola per parola,
+ *    come nel catalogo predefinito.
+ * Restituisce le canzoni giocabili nell'ordine della playlist.
  */
 export async function loadPlaylistSongs(params: {
   key: string
@@ -554,84 +857,163 @@ export async function loadPlaylistSongs(params: {
   settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
   listenSeconds?: number
   signal?: AbortSignal
-  onProgress?: (found: number, total: number, processed?: number) => void
+  onProgress?: (progress: PlaylistProgress) => void
+  transcribe?: PlaylistTranscriber
 }): Promise<DailySong[]> {
-  const { key, playlistId, playlistName, settings, listenSeconds, signal, onProgress } = params
+  const {
+    key,
+    playlistId,
+    playlistName,
+    settings,
+    listenSeconds,
+    signal,
+    onProgress,
+    transcribe = browserTranscribe,
+  } = params
   const listen = listenSeconds && listenSeconds > 0 ? listenSeconds : 10
-  onProgress?.(0, 0)
+  const notify = (progress: PlaylistProgress) => {
+    if (!signal?.aborted) onProgress?.(progress)
+  }
+  notify({ stage: 'tracks', total: 0, processed: 0, found: 0, synced: 0 })
   const items = await fetchAllPlaylistItems(key, playlistId, signal)
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
   if (items.length === 0) return []
   const total = items.length
-  onProgress?.(0, total)
-  const results: (DailySong | null)[] = new Array(total).fill(null)
-  let next = 0
-  let found = 0
-  let processed = 0
-  const worker = async () => {
+  notify({ stage: 'tracks', total, processed: 0, found: 0, synced: 0 })
+
+  const durations = await fetchVideoDurations(key, items.map((item) => item.id), signal)
+  if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+  notify({ stage: 'search', total, processed: 0, found: 0, synced: 0 })
+
+  // Fase 1: anteprima Apple e testo LRCLIB per ogni brano (in parallelo).
+  const prepared: (PreparedTrack | null)[] = new Array(total).fill(null)
+  let nextIndex = 0
+  let processedSearch = 0
+  let foundSearch = 0
+  const searchWorker = async () => {
     while (!signal?.aborted) {
-      const index = next++
+      const index = nextIndex++
       if (index >= total) return
       const item = items[index]!
       try {
         const { artist, title } = parseVideoTitle(item.title, item.channelTitle)
+        const durationSec = durations.get(item.id)
         if (artist && title) {
-          const apple = await fetchAppleTrack(artist, title, undefined, signal)
+          const cacheKey = appleCacheKey(artist, title, durationSec)
+          let apple: AppleMatch | null = getAppleCache()[cacheKey] ?? null
+          if (!apple) {
+            apple = await fetchAppleTrack(artist, title, durationSec, signal)
+            if (apple) saveAppleMatch(cacheKey, apple)
+          }
           if (apple && !signal?.aborted) {
-            const lyrics = await fetchLyrics(artist, title, apple.trackTimeMillis, signal)
+            const lyrics = await fetchLyrics(artist, title, apple.trackTimeMillis ? apple.trackTimeMillis / 1000 : durationSec, signal)
             if (!signal?.aborted) {
-              const track: PlaylistTrack = {
-                id: item.id,
-                title,
-                artist,
-                durationMs: apple.trackTimeMillis,
-              }
-              let song: DailySong | null = null
-              // Prova la sincronia parola per parola con Whisper sull'anteprima Apple.
-              const lrclibLines: string[] = []
-              if (lyrics?.syncedLyrics) {
-                for (const rawLine of lyrics.syncedLyrics.split(/\r?\n/)) {
-                  const text = rawLine.replace(/^\[[^\]]*\]/, '').trim()
-                  if (text) lrclibLines.push(text)
-                }
-              }
-              if (lyrics?.plainLyrics) {
-                for (const rawLine of lyrics.plainLyrics.split(/\r?\n/)) {
-                  const text = rawLine.trim()
-                  if (text) lrclibLines.push(text)
-                }
-              }
-              const whisperLines = await transcribePreview(apple.previewUrl, lrclibLines, signal)
-              if (whisperLines && whisperLines.length >= 2 && !signal?.aborted) {
-                song = buildPlaylistWhisperSong({
-                  track,
-                  apple,
-                  lines: whisperLines,
-                  playlistId,
-                  playlistName,
-                  settings,
-                  listenSeconds: listen,
-                })
-              }
-              // Ripiego sul testo LRCLIB senza tempi parola per parola.
-              if (!song && lyrics) {
-                song = buildPlaylistSong({ track, apple, lyrics, playlistId, playlistName, settings })
-              }
-              if (song) {
-                results[index] = song
-                found++
-              }
+              prepared[index] = { item, artist, title, apple, lyrics }
+              foundSearch++
             }
           }
         }
       } catch {
         // Brano non utilizzabile: si passa al successivo.
       }
-      processed++
-      if (!signal?.aborted) onProgress?.(found, total, processed)
+      processedSearch++
+      notify({
+        stage: 'search',
+        total,
+        processed: processedSearch,
+        found: foundSearch,
+        synced: 0,
+        current: item.title,
+      })
     }
   }
-  await Promise.all(Array.from({ length: Math.min(CONCURRENCY, total) }, () => worker()))
+  await Promise.all(Array.from({ length: Math.min(SEARCH_CONCURRENCY, total) }, () => searchWorker()))
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+
+  // Fase 2: sincronia parola per parola con Whisper, un brano alla volta.
+  const results: (DailySong | null)[] = new Array(total).fill(null)
+  let processedSync = 0
+  let foundSync = 0
+  let syncedCount = 0
+  let modelProgress: number | undefined
+  const reportSync = (current?: string) =>
+    notify({
+      stage: 'sync',
+      total,
+      processed: processedSync,
+      found: foundSync,
+      synced: syncedCount,
+      modelProgress,
+      current,
+    })
+  reportSync()
+  for (let index = 0; index < total; index++) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    const entry = prepared[index]
+    if (!entry) {
+      processedSync++
+      reportSync()
+      continue
+    }
+    const track = {
+      id: entry.item.id,
+      title: entry.title,
+      artist: entry.artist,
+      durationMs: entry.apple.trackTimeMillis,
+      cover: entry.apple.artwork,
+    }
+    let words: WhisperWord[] | null = null
+    try {
+      words = await transcribe(entry.apple.previewUrl, signal, (ratio) => {
+        modelProgress = ratio
+        if (ratio < 1) {
+          notify({
+            stage: 'model',
+            total,
+            processed: processedSync,
+            found: foundSync,
+            synced: syncedCount,
+            modelProgress: ratio,
+          })
+        } else {
+          reportSync(`${entry.artist} - ${entry.title}`)
+        }
+      })
+    } catch {
+      words = null
+    }
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+    let song: DailySong | null = null
+    if (words && words.length > 0) {
+      song = buildPlaylistSyncedSong({
+        track,
+        apple: entry.apple,
+        words,
+        lyrics: entry.lyrics,
+        playlistId,
+        playlistName,
+        settings,
+        listenSeconds: listen,
+      })
+      if (song?.lyricTimings && song.lyricTimings.length > 0) syncedCount++
+    }
+    // Ripiego: testo LRCLIB senza tempi (il testo compare comunque durante l'ascolto).
+    if (!song && entry.lyrics) {
+      song = buildPlaylistSong({
+        track,
+        apple: entry.apple,
+        lyrics: entry.lyrics,
+        playlistId,
+        playlistName,
+        settings,
+      })
+    }
+    if (song) {
+      results[index] = song
+      foundSync++
+    }
+    processedSync++
+    reportSync(`${entry.artist} - ${entry.title}`)
+  }
   return results.filter((song): song is DailySong => song !== null)
 }

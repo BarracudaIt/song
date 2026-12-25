@@ -30,16 +30,22 @@ import {
 } from '../src/shared/github'
 import type { GitHubConnection, SiteConfig, Song } from '../src/shared/types'
 import {
+  alignWhisperWords,
   buildPlaylistSong,
+  buildPlaylistSyncedSong,
+  lyricTextLines,
   normalizeForMatch,
   parseSyncedLyrics,
   parseVideoTitle,
   parseWordSync,
   parseYouTubeDuration,
+  pickPreviewRound,
   pickTimedRound,
   primaryArtist,
   tokenizeWords,
+  whisperWordsFromOutput,
 } from '../src/shared/playlist'
+import type { WhisperWord } from '../src/shared/playlist'
 
 const connection: GitHubConnection = {
   owner: 'mario-rossi',
@@ -705,5 +711,126 @@ describe('playlist', () => {
     expect(validateConfig(cfg)).toEqual([])
     const bad = coerceConfig({ ...DEFAULT_CONFIG, youtubeApiKey: 'AQ.test' })
     expect(validateConfig(bad).some((error) => error.includes('AIza'))).toBe(true)
+  })
+
+  test('ricava artista e titolo anche con i due punti o feat. nel titolo', () => {
+    expect(parseVideoTitle('Metallica: Nothing Else Matters (Official Music Video)', 'Metallica')).toEqual({
+      artist: 'Metallica',
+      title: 'Nothing Else Matters',
+    })
+    expect(parseVideoTitle('Artista - Canzone feat. Tizio', 'ArtistaVEVO')).toEqual({
+      artist: 'Artista',
+      title: 'Canzone',
+    })
+    expect(parseVideoTitle('Artista – Canzone (Official Video)', 'ArtistaVEVO')).toEqual({
+      artist: 'Artista',
+      title: 'Canzone',
+    })
+    expect(parseVideoTitle('Lisa Loeb "Stay (I Missed You)" Music Video', 'Lisa Loeb Official')).toEqual({
+      artist: 'Lisa Loeb',
+      title: 'Stay',
+    })
+    expect(parseVideoTitle('Push', 'Matchbox Twenty - Topic')).toEqual({
+      artist: 'Matchbox Twenty',
+      title: 'Push',
+    })
+  })
+
+  test('legge le parole e i tempi dall’output di Whisper', () => {
+    const words = whisperWordsFromOutput({
+      chunks: [
+        { text: ' Never', timestamp: [1.5, 2] },
+        { text: ' gonna', timestamp: [2, 2.4] },
+        { text: " don't", timestamp: [2.4, 3.1] },
+        { text: ' .', timestamp: [29.9, 29.9] },
+      ],
+    })
+    expect(words.map((word) => word.text)).toEqual(['Never', 'gonna', "don't"])
+    expect(words[0]!.start).toBe(1.5)
+    expect(words[1]!.start).toBe(2)
+    expect(words[2]!.start).toBe(2.4)
+    expect(words[2]!.end).toBeCloseTo(3.1, 5)
+  })
+
+  test('allinea Whisper al testo LRCLIB e sceglie la finestra di ascolto', () => {
+    const lines = [
+      'Never gonna let you down',
+      'Never gonna run around and desert you',
+      'Never gonna make you cry',
+      'Never gonna say goodbye',
+      'Never gonna tell a lie and hurt you',
+    ]
+    const words: WhisperWord[] = [
+      { text: 'You', start: 0.4, end: 0.7 },
+      { text: 'are', start: 0.8, end: 1 },
+      { text: 'never', start: 1.2, end: 1.5 },
+      { text: 'gonna', start: 1.6, end: 1.9 },
+      { text: 'let', start: 2, end: 2.3 },
+      { text: 'you', start: 2.4, end: 2.6 },
+      { text: 'down', start: 2.7, end: 3.1 },
+      { text: 'Never', start: 3.4, end: 3.6 },
+      { text: 'gonna', start: 3.7, end: 3.9 },
+      { text: 'run', start: 4, end: 4.3 },
+      { text: 'around', start: 4.4, end: 4.9 },
+      { text: 'and', start: 5, end: 5.2 },
+      { text: 'deserve', start: 5.5, end: 5.9 },
+      { text: 'you', start: 5.9, end: 6.2 },
+      { text: 'Never', start: 6.9, end: 7.1 },
+      { text: 'gonna', start: 7.2, end: 7.5 },
+      { text: 'make', start: 7.6, end: 7.9 },
+      { text: 'you', start: 8, end: 8.2 },
+      { text: 'cry', start: 8.3, end: 8.5 },
+    ]
+    expect(lyricTextLines({ plainLyrics: `[Verse 1]\n${lines.slice(0, 3).join('\n')}\n\n${lines.slice(3).join('\n')}` })).toEqual(lines)
+    const aligned = alignWhisperWords(words, lines)
+    expect(aligned.length).toBe(3)
+    expect(aligned[0]!.lineIndex).toBe(0)
+    expect(aligned[0]!.text).toBe('Never gonna let you down')
+    expect(aligned[0]!.wordTimes).toEqual([1.2, 1.6, 2, 2.4, 2.7])
+    expect(aligned[1]!.lineIndex).toBe(1)
+    expect(aligned[1]!.text).toBe('Never gonna run around and desert you')
+    expect(aligned[1]!.wordTimes).toEqual([3.4, 3.7, 4, 4.4, 5, 5.5, 5.9])
+    expect(aligned[2]!.text).toBe('Never gonna make you cry')
+    expect(aligned[2]!.wordTimes).toEqual([6.9, 7.2, 7.6, 8, 8.3])
+
+    const settings = { answerMinChars: 3, answerMaxChars: 10 }
+    const round = pickPreviewRound(aligned, lines, 10, settings)
+    expect(round).not.toBeNull()
+    expect(round!.previewStart).toBe(0.95)
+    expect(round!.lyric).toBe(lines.slice(0, 3).join('\n'))
+    expect(round!.guessLyric).toBe('Never gonna say ___')
+    expect(round!.answer).toBe('goodbye')
+    expect(round!.timings.length).toBe(tokenizeWords(round!.lyric).length)
+    expect(round!.timings[0]).toBe(0.25)
+    expect(round!.timings[12]).toBe(5.95)
+
+    const base = {
+      track: { id: 'dQw4w9WgXcQ', title: 'Never Gonna Give You Up', artist: 'Rick Astley', durationMs: 213000 },
+      apple: { previewUrl: 'https://audio-ssl.itunes.apple.com/never.m4a', artwork: 'https://is1-ssl.mzstatic.com/never.jpg' },
+      words,
+      lyrics: { plainLyrics: lines.join('\n') },
+      playlistId: 'pl1',
+      playlistName: 'Playlist test',
+      settings,
+      listenSeconds: 10,
+    }
+    const song = buildPlaylistSyncedSong(base)
+    expect(song).not.toBeNull()
+    expect(song!.themeId).toBe('playlist:pl1')
+    expect(song!.youtubeId).toBe('dQw4w9WgXcQ')
+    expect(song!.previewUrl).toBe(base.apple.previewUrl)
+    expect(song!.previewStart).toBe(0.95)
+    expect(song!.start).toBe(0)
+    expect(song!.lyric).toBe(lines.slice(0, 3).join('\n'))
+    expect(song!.lyricTimings!.length).toBe(tokenizeWords(song!.lyric).length)
+    expect(song!.guessLyric).toBe('Never gonna say ___')
+    expect(song!.answer).toBe('goodbye')
+    expect(buildPlaylistSyncedSong({ ...base, lyrics: null })).toBeNull()
+    // Senza LRCLIB usa le righe ricavate da Whisper.
+    const whisperOnly = buildPlaylistSyncedSong({ ...base, lyrics: null, listenSeconds: 3 })
+    expect(whisperOnly).not.toBeNull()
+    expect(whisperOnly!.lyricTimings!.length).toBe(tokenizeWords(whisperOnly!.lyric).length)
+    expect(whisperOnly!.guessLyric).toBe('Never gonna make you ___')
+    expect(whisperOnly!.answer).toBe('cry')
   })
 })
