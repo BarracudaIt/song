@@ -337,12 +337,14 @@ async function fetchVideoDetails(
   return details
 }
 
-// LRCLIB ha limiti di richieste: si distanziano gli inizi e, dopo un rifiuto
-// (429/403), si aspetta un po' prima di riprovare.
+// LRCLIB limita le richieste per IP (circa 90 al minuto per un client che si
+// identifica). Si distanziano gli inizi, si dice chi siamo con X-User-Agent e,
+// dopo un 429, si rispetta Retry-After con un piccolo ritardo casuale in più.
+const LRCLIB_CLIENT = 'LyricRush v1.0 (https://barracudait.github.io/song/)'
 let apiQueue: Promise<void> = Promise.resolve()
 let apiLastAt = 0
 let apiCooldownUntil = 0
-const API_GAP_MS = 400
+const API_GAP_MS = 700
 
 function apiSlot(): Promise<void> {
   const next = apiQueue.then(async () => {
@@ -354,63 +356,54 @@ function apiSlot(): Promise<void> {
   return next
 }
 
-function slowDownApis(ms: number) {
+function pauseApis(ms: number) {
   apiCooldownUntil = Math.max(apiCooldownUntil, Date.now() + ms)
 }
 
+function retryAfterMs(response: Response): number {
+  const header = response.headers.get('retry-after')
+  const seconds = header ? Number(header) : NaN
+  const base = Number.isFinite(seconds) && seconds > 0 ? seconds * 1000 : 2000
+  return Math.round(base * (1 + Math.random() * 0.3))
+}
+
 async function fetchJson<T>(url: string, signal?: AbortSignal): Promise<T | null> {
-  for (let attempt = 0; attempt < 5; attempt++) {
+  for (let attempt = 0; attempt < 6; attempt++) {
     if (signal?.aborted) return null
     await apiSlot()
     if (signal?.aborted) return null
     const controller = new AbortController()
-    const timer = globalThis.setTimeout(() => controller.abort(), 9000)
+    const timer = globalThis.setTimeout(() => controller.abort(), 12000)
     const onAbort = () => controller.abort()
     signal?.addEventListener('abort', onAbort, { once: true })
-    let retry = false
     try {
-      const response = await fetch(url, { signal: controller.signal })
+      const response = await fetch(url, {
+        signal: controller.signal,
+        headers: { 'X-User-Agent': LRCLIB_CLIENT },
+      })
       if (response.ok) {
         try {
           return (await response.json()) as T
         } catch {
-          retry = true
+          pauseApis(500 * 2 ** attempt)
         }
+      } else if (response.status === 429 || response.status === 503) {
+        // Limite di richieste: si aspetta quanto dice Retry-After (più jitter).
+        pauseApis(retryAfterMs(response))
+      } else if (response.status >= 500) {
+        pauseApis(600 * 2 ** attempt)
       } else {
-        // Rate limit o errore temporaneo del servizio: si riprova tra poco.
-        retry = response.status === 429 || response.status === 403 || response.status >= 500
-        if (!retry) return null
+        return null
       }
     } catch {
       if (signal?.aborted) return null
-      retry = true
+      pauseApis(600 * 2 ** attempt)
     } finally {
       globalThis.clearTimeout(timer)
       signal?.removeEventListener('abort', onAbort)
     }
-    if (!retry) return null
-    slowDownApis(1000)
-    await waitWithAbort(700 * 2 ** attempt, signal)
   }
   return null
-}
-
-function waitWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
-  return new Promise<void>((resolve) => {
-    if (signal?.aborted) {
-      resolve()
-      return
-    }
-    const timer = globalThis.setTimeout(resolve, ms)
-    signal?.addEventListener(
-      'abort',
-      () => {
-        globalThis.clearTimeout(timer)
-        resolve()
-      },
-      { once: true },
-    )
-  })
 }
 
 const VERSION_HINT =
@@ -494,7 +487,6 @@ export async function fetchLyrics(
   if (!targetTitle) return null
   const queries: URLSearchParams[] = []
   if (title && primary) queries.push(new URLSearchParams({ q: `${primary} ${title}` }))
-  if (title && primary) queries.push(new URLSearchParams({ track_name: title, artist_name: primary }))
   if (title) queries.push(new URLSearchParams({ q: title }))
   let best: { score: number; lyrics: PlaylistLyrics } | null = null
   for (const params of queries) {
@@ -595,7 +587,7 @@ function saveLyricsCache(key: string, lyrics: PlaylistLyrics) {
   }
 }
 
-const SEARCH_CONCURRENCY = 4
+const SEARCH_CONCURRENCY = 8
 
 type PreparedTrack = {
   item: RawPlaylistItem
