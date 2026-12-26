@@ -308,8 +308,6 @@ function RoundPlayer({
   const ytPlayerRef = useRef<YTPlayer | null>(null)
   const ytStateRef = useRef<number>(-1)
   const ytPlayedRef = useRef(false)
-  const ytAlignedRef = useRef(false)
-  const ytPauseTimerRef = useRef(0)
 
   const [listenRemaining, setListenRemaining] = useState(listenMs)
   const listenRemainingRef = useRef(listenMs)
@@ -509,7 +507,6 @@ function RoundPlayer({
         host.innerHTML = ''
         ytStateRef.current = -1
         ytPlayedRef.current = false
-        ytAlignedRef.current = false
         const mount = document.createElement('div')
         host.appendChild(mount)
         player = new YT.Player(mount, {
@@ -548,7 +545,6 @@ function RoundPlayer({
               if (cancelled) return
               const state = event.data
               ytStateRef.current = state
-              window.clearTimeout(ytPauseTimerRef.current)
               if (state === 1) {
                 if (phaseRef.current !== 'listening') {
                   // Fuori dall'ascolto il video non deve mai andare: si ferma subito.
@@ -566,17 +562,6 @@ function RoundPlayer({
               } else if (state === 2) {
                 ytPlayingRef.current = false
                 setYtPlaying(false)
-                if (phaseRef.current === 'listening' && !userPausedRef.current) {
-                  // Pausa non chiesta da noi: si controlla tra poco che non sia
-                  // un passaggio momentaneo (pubblicità o buffering).
-                  ytPauseTimerRef.current = window.setTimeout(() => {
-                    if (cancelled || phaseRef.current !== 'listening') return
-                    if (ytStateRef.current === 2 && !userPausedRef.current) {
-                      userPausedRef.current = true
-                      setUserPaused(true)
-                    }
-                  }, 700)
-                }
               } else if (state === 0) {
                 ytPlayingRef.current = false
                 setYtPlaying(false)
@@ -615,7 +600,6 @@ function RoundPlayer({
     })()
     return () => {
       cancelled = true
-      window.clearTimeout(ytPauseTimerRef.current)
       try {
         player?.destroy()
       } catch {
@@ -623,7 +607,6 @@ function RoundPlayer({
       }
       if (ytPlayerRef.current === player) ytPlayerRef.current = null
       ytPlayedRef.current = false
-      ytAlignedRef.current = false
       ytPlayingRef.current = false
       setYtPlaying(false)
       host.innerHTML = ''
@@ -645,7 +628,6 @@ function RoundPlayer({
         if (ytPlayedRef.current) player.seekTo(previewStartRef.current, true)
         player.playVideo()
         ytPlayedRef.current = true
-        ytAlignedRef.current = false
       } catch {
         failAudio()
       }
@@ -754,8 +736,9 @@ function RoundPlayer({
     const firstCheck = window.setTimeout(() => {
       if (phaseRef.current !== 'listening' || userPausedRef.current) return
       if (engineNow === 'yt') {
+        // Ammessi: in riproduzione, in pausa (pubblicità) o in buffering.
         const state = ytStateRef.current
-        if (state !== 1 && state !== 3) failAudio()
+        if (state !== 1 && state !== 2 && state !== 3) failAudio()
       } else if (!(currentPlaybackTime() - previewStartRef.current > 0.35)) {
         failAudio()
       }
@@ -764,7 +747,12 @@ function RoundPlayer({
       engineNow === 'yt'
         ? window.setTimeout(() => {
             if (phaseRef.current !== 'listening' || userPausedRef.current) return
-            if (!(currentPlaybackTime() - previewStartRef.current > 0.35)) failAudio()
+            const now = currentPlaybackTime()
+            if (now > previewStartRef.current + 0.35) return
+            // La canzone sta andando ma il player è partito prima del verso:
+            // si aspetta che arrivi al secondo giusto invece di dare errore.
+            if (ytOnContent() && ytStateRef.current === 1 && now > 1) return
+            failAudio()
           }, 90000)
         : 0
     return () => {
@@ -785,21 +773,6 @@ function RoundPlayer({
           // resta fermo e riparte quando comincia il video.
           const onContent = engineRef.current !== 'yt' || ytOnContent()
           if (onContent) {
-            if (engineRef.current === 'yt' && !ytAlignedRef.current) {
-              try {
-                const now = ytPlayerRef.current?.getCurrentTime() ?? 0
-                if (now >= previewStartRef.current - 1.5) {
-                  ytAlignedRef.current = true
-                } else if (now > 0.2 || ytStateRef.current === 1) {
-                  // Il video è partito da un punto sbagliato (per esempio dopo
-                  // una pubblicità): lo si riporta al secondo del verso.
-                  ytAlignedRef.current = true
-                  ytPlayerRef.current?.seekTo(previewStartRef.current, true)
-                }
-              } catch {
-                // ignore
-              }
-            }
             const elapsedMs = Math.max(0, (currentPlaybackTime() - previewStartRef.current) * 1000)
             const next = Math.max(0, listenMsRef.current - elapsedMs)
             listenRemainingRef.current = next
@@ -875,6 +848,14 @@ function RoundPlayer({
       } catch {
         // ignore
       }
+    } else if (engineRef.current === 'yt') {
+      // Il video è fermo (per esempio in pausa per una pubblicità): si prova a
+      // farlo ripartire senza toccare il timer.
+      try {
+        ytPlayerRef.current?.playVideo()
+      } catch {
+        // ignore
+      }
     }
   }
 
@@ -893,8 +874,6 @@ function RoundPlayer({
     setYtPlaying(false)
     ytStateRef.current = -1
     ytPlayedRef.current = false
-    ytAlignedRef.current = false
-    window.clearTimeout(ytPauseTimerRef.current)
     try {
       ytPlayerRef.current?.pauseVideo()
     } catch {
