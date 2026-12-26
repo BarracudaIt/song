@@ -53,7 +53,8 @@ type YTPlayer = {
   cueVideoById: (options: { videoId: string; startSeconds?: number }) => void
   getCurrentTime: () => number
   getDuration: () => number
-  getAdState?: () => number
+  unloadModule?: (name: string) => void
+  setOption?: (module: string, option: string, value: unknown) => void
   setVolume: (volume: number) => void
   mute: () => void
   unMute: () => void
@@ -307,7 +308,8 @@ function RoundPlayer({
   const ytHostRef = useRef<HTMLDivElement>(null)
   const ytPlayerRef = useRef<YTPlayer | null>(null)
   const ytStateRef = useRef<number>(-1)
-  const ytPlayedRef = useRef(false)
+  const ytSeekTriesRef = useRef(0)
+  const ytLastSeekAtRef = useRef(0)
 
   const [listenRemaining, setListenRemaining] = useState(listenMs)
   const listenRemainingRef = useRef(listenMs)
@@ -462,30 +464,33 @@ function RoundPlayer({
     return audioRef.current?.currentTime ?? previewStartRef.current
   }
 
-  function ytIsAd(): boolean {
-    const player = ytPlayerRef.current
-    if (!player) return false
-    try {
-      if (typeof player.getAdState === 'function') {
-        const adState = player.getAdState()
-        if (adState === 1 || adState === 2 || adState === 3) return true
-      }
-    } catch {
-      // ignore
-    }
-    return false
-  }
-
   /** Vero quando il player YouTube riproduce la canzone e non una pubblicità. */
   function ytOnContent(): boolean {
     const player = ytPlayerRef.current
-    if (!player || ytIsAd()) return false
-    if (!song.durationSec) return true
+    if (!player || !song.durationSec) return true
     try {
       const duration = player.getDuration()
-      return duration > 0 && Math.abs(duration - song.durationSec) <= 6
+      // Durata 0: il video sta ancora caricando i dati, non si blocca il timer.
+      if (!(duration > 0)) return true
+      // Una pubblicità ha una durata diversa da quella della canzone.
+      return Math.abs(duration - song.durationSec) <= 6
     } catch {
       return true
+    }
+  }
+
+  /** Spegne sottotitoli e altre funzioni extra del player YouTube. */
+  function ytHideExtras(player: YTPlayer | null): void {
+    if (!player) return
+    try {
+      if (typeof player.unloadModule === 'function') player.unloadModule('captions')
+    } catch {
+      // ignore
+    }
+    try {
+      if (typeof player.setOption === 'function') player.setOption('captions', 'track', {})
+    } catch {
+      // ignore
     }
   }
 
@@ -506,7 +511,8 @@ function RoundPlayer({
         if (cancelled) return
         host.innerHTML = ''
         ytStateRef.current = -1
-        ytPlayedRef.current = false
+        ytSeekTriesRef.current = 0
+        ytLastSeekAtRef.current = 0
         const mount = document.createElement('div')
         host.appendChild(mount)
         player = new YT.Player(mount, {
@@ -519,6 +525,8 @@ function RoundPlayer({
             rel: 0,
             playsinline: 1,
             iv_load_policy: 3,
+            cc_load_policy: 0,
+            autohide: 1,
             start: Math.max(0, Math.floor(previewStartRef.current)),
           },
           events: {
@@ -538,6 +546,7 @@ function RoundPlayer({
               } catch {
                 // ignore
               }
+              ytHideExtras(player)
               setAudioReady(true)
               changeEngine('yt')
             },
@@ -559,6 +568,7 @@ function RoundPlayer({
                 }
                 ytPlayingRef.current = true
                 setYtPlaying(true)
+                ytHideExtras(player)
               } else if (state === 2) {
                 ytPlayingRef.current = false
                 setYtPlaying(false)
@@ -606,7 +616,8 @@ function RoundPlayer({
         // ignore
       }
       if (ytPlayerRef.current === player) ytPlayerRef.current = null
-      ytPlayedRef.current = false
+      ytSeekTriesRef.current = 0
+      ytLastSeekAtRef.current = 0
       ytPlayingRef.current = false
       setYtPlaying(false)
       host.innerHTML = ''
@@ -623,11 +634,15 @@ function RoundPlayer({
         return
       }
       try {
-        // La prima volta il video è già in coda al secondo del verso (cueVideoById)
-        // e playVideo parte da lì; con "Riascolta" si torna a quel secondo.
-        if (ytPlayedRef.current) player.seekTo(previewStartRef.current, true)
+        // Si parte sempre dal secondo del verso. Il video è già in coda
+        // (cueVideoById), ma dopo una pubblicità o un caricamento lento
+        // YouTube può ripartire da zero: seekTo lo riporta al verso. Qui siamo
+        // dentro il clic dell'utente, quindi il video non parte da solo.
+        player.seekTo(previewStartRef.current, true)
         player.playVideo()
-        ytPlayedRef.current = true
+        ytSeekTriesRef.current = 0
+        ytLastSeekAtRef.current = performance.now()
+        ytHideExtras(player)
       } catch {
         failAudio()
       }
@@ -772,6 +787,26 @@ function RoundPlayer({
           // Su YouTube si conta solo la canzone: durante una pubblicità il tempo
           // resta fermo e riparte quando comincia il video.
           const onContent = engineRef.current !== 'yt' || ytOnContent()
+          if (onContent && engineRef.current === 'yt' && ytStateRef.current === 1) {
+            // Guardia di avvio: se la canzone sta andando prima del verso
+            // (per esempio ripartita da zero dopo una pubblicità), la si
+            // riporta al secondo del verso, al massimo tre volte.
+            const now = currentPlaybackTime()
+            if (
+              now > 0.4 &&
+              now < previewStartRef.current - 2.5 &&
+              ytSeekTriesRef.current < 3 &&
+              performance.now() - ytLastSeekAtRef.current > 3000
+            ) {
+              ytSeekTriesRef.current += 1
+              ytLastSeekAtRef.current = performance.now()
+              try {
+                ytPlayerRef.current?.seekTo(previewStartRef.current, true)
+              } catch {
+                // ignore
+              }
+            }
+          }
           if (onContent) {
             const elapsedMs = Math.max(0, (currentPlaybackTime() - previewStartRef.current) * 1000)
             const next = Math.max(0, listenMsRef.current - elapsedMs)
@@ -873,7 +908,8 @@ function RoundPlayer({
     ytPlayingRef.current = false
     setYtPlaying(false)
     ytStateRef.current = -1
-    ytPlayedRef.current = false
+    ytSeekTriesRef.current = 0
+    ytLastSeekAtRef.current = 0
     try {
       ytPlayerRef.current?.pauseVideo()
     } catch {
