@@ -4,21 +4,7 @@ export type PlaylistLyrics = {
   syncedLyrics?: string | null
   lyricsfile?: string | null
   plainLyrics?: string | null
-}
-
-export type PlaylistTrack = {
-  id: string
-  title: string
-  artist: string
-  durationMs?: number
-  cover?: string
-}
-
-/** Dati di un brano trovato su iTunes (anteprima audio e copertina). */
-export type AppleTrackMatch = {
-  previewUrl: string
-  artwork?: string
-  trackTimeMillis?: number
+  hasWordSync?: boolean
 }
 
 export type PlaylistVideo = {
@@ -305,9 +291,10 @@ export function parseWordSync(lyricsfile: string, durationSec?: number): TimedLi
       }
       continue
     }
-    const end = /^\s+end_ms:\s*(\d+)/.exec(rawLine)
+    const end = /^(\s+)end_ms:\s*(\d+)/.exec(rawLine)
     if (end) {
-      current.endMs = Number(end[1])
+      // end_ms di una parola (rientro maggiore) non cambia la fine della riga.
+      if (end[1]!.length <= 2) current.endMs = Number(end[2])
       inWords = false
     }
   }
@@ -366,7 +353,7 @@ function blankLine(line: string, settings: Pick<GameSettings, 'answerMinChars' |
   return { guessLyric, answer: token.text.toLowerCase() }
 }
 
-type TimedRound = {
+export type TimedRound = {
   lyric: string
   guessLyric: string
   answer: string
@@ -415,26 +402,41 @@ function groupStanzas(lines: TimedLine[], plainLyrics?: string | null): TimedLin
       if (group.length > 0) groups.push(group)
       return groups
     }
-    // Allineamento parziale: ogni riga con tempi va alla strofa della riga uguale più vicina.
-    const byStanza = new Map<number, TimedLine[]>()
+    // Allineamento parziale: ogni riga con tempi prende la strofa della riga
+    // uguale più vicina. Le righe non trovate restano nella strofa precedente:
+    // così le righe con tempi restano sempre consecutive e non si saltano versi.
+    const stanzaIds: number[] = []
     let pointer = 0
+    let lastId = plainIds[0] ?? 0
     for (let index = 0; index < timedKeys.length; index++) {
       const key = timedKeys[index]!
       let found = -1
-      for (let scan = pointer; scan < Math.min(plainTexts.length, pointer + 6); scan++) {
+      for (let scan = pointer; scan < Math.min(plainTexts.length, pointer + 8); scan++) {
         if (plainTexts[scan] === key) {
           found = scan
           break
         }
       }
-      if (found < 0) continue
-      pointer = found + 1
-      const id = plainIds[found]!
-      const list = byStanza.get(id)
-      if (list) list.push(lines[index]!)
-      else byStanza.set(id, [lines[index]!])
+      if (found >= 0) {
+        pointer = found + 1
+        lastId = plainIds[found]!
+      }
+      stanzaIds.push(lastId)
     }
-    if (byStanza.size > 0) return [...byStanza.values()]
+    const groups: TimedLine[][] = []
+    let currentId = -1
+    let group: TimedLine[] = []
+    lines.forEach((line, index) => {
+      const id = stanzaIds[index]!
+      if (group.length > 0 && id !== currentId) {
+        groups.push(group)
+        group = []
+      }
+      currentId = id
+      group.push(line)
+    })
+    if (group.length > 0) groups.push(group)
+    if (groups.length > 0) return groups
   }
   const stanzas: TimedLine[][] = []
   let current: TimedLine[] = []
@@ -463,11 +465,11 @@ function timingsFor(heard: TimedLine[], listenStart: number): number[] | null {
             const span = Math.max(0.3, line.end - line.start)
             return line.start + (span * index) / Math.max(1, tokens.length)
           })
-    for (const time of local) times.push(Math.max(0, time - listenStart))
+    for (const time of local) times.push(Math.max(0, Math.round((time - listenStart) * 100) / 100))
   }
   if (times.length === 0) return null
   for (let index = 1; index < times.length; index++) {
-    if (times[index]! < times[index - 1]! + 0.04) times[index] = times[index - 1]! + 0.04
+    if (times[index]! < times[index - 1]! + 0.04) times[index] = Math.round((times[index - 1]! + 0.04) * 100) / 100
   }
   return times
 }
@@ -475,6 +477,8 @@ function timingsFor(heard: TimedLine[], listenStart: number): number[] | null {
 /**
  * Sceglie un ritornello (o la strofa più ripetuta) e prepara i versi da ascoltare
  * con i tempi parola per parola, più il verso successivo da indovinare.
+ * Le righe sentite finiscono dentro i secondi di ascolto; la riga da indovinare
+ * non deve essere già cantata.
  */
 export function pickTimedRound(
   lines: TimedLine[],
@@ -482,8 +486,9 @@ export function pickTimedRound(
   settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
   plainLyrics?: string | null,
 ): TimedRound | null {
-  if (lines.length < 2) return null
-  const stanzas = groupStanzas([...lines].sort((a, b) => a.start - b.start), plainLyrics)
+  if (lines.length < 2 || listenSeconds <= 0) return null
+  const sorted = [...lines].sort((a, b) => a.start - b.start)
+  const stanzas = groupStanzas(sorted, plainLyrics)
   const counts = new Map<string, number>()
   const keyed = stanzas.map((stanza) => {
     const key = stanza.map((line) => normalizeForMatch(line.text)).join(' | ')
@@ -497,37 +502,48 @@ export function pickTimedRound(
     const bOk = b.stanza.length >= 2 && b.stanza.length <= 8 ? 1 : 0
     return bOk - aOk
   })
+  const lead = 0.25
+  const tolerance = 0.15
+  let fallback: { round: TimedRound; score: number } | null = null
   for (const { stanza } of keyed) {
     if (stanza.length < 2) continue
     for (let first = 0; first + 1 < stanza.length; first++) {
-      let last = first
+      const listenStart = Math.max(0, Math.round((stanza[first]!.start - lead) * 100) / 100)
+      const windowEnd = listenStart + listenSeconds
+      let last = first - 1
       while (
         last + 1 < stanza.length &&
         last + 1 - first < 4 &&
-        stanza[last + 1]!.end - stanza[first]!.start <= listenSeconds + 1.5
+        stanza[last + 1]!.end <= windowEnd + tolerance
       ) {
         last++
       }
+      if (last < first) continue
       const guessIndex = last + 1
       if (guessIndex >= stanza.length) continue
       const heard = stanza.slice(first, last + 1)
-      const heardText = heard.map((line) => line.text).join(' ')
+      const heardText = heard.map((line) => line.text).join('\n')
       if (heardText.length > 480) continue
       const blanked = blankLine(stanza[guessIndex]!.text, settings)
       if (!blanked) continue
-      const listenStart = Math.max(0, Math.round((stanza[first]!.start - 0.25) * 100) / 100)
       const timings = timingsFor(heard, listenStart)
       if (!timings) continue
-      return {
+      const guessLine = stanza[guessIndex]!
+      const guessStart = guessLine.wordTimes?.[0] ?? guessLine.start
+      const guessAudible = guessStart < windowEnd - tolerance
+      const round: TimedRound = {
         lyric: heardText,
         guessLyric: blanked.guessLyric.slice(0, 240),
         answer: blanked.answer.slice(0, 30),
         start: listenStart,
         timings,
       }
+      if (!guessAudible) return round
+      const score = heard.length * 10
+      if (!fallback || score > fallback.score) fallback = { round, score }
     }
   }
-  return null
+  return fallback?.round ?? null
 }
 
 /** Sceglie le righe con tempi: preferisce il lyricsfile (parola per parola), poi l'LRC. */
@@ -538,136 +554,13 @@ export function timedLinesFor(lyrics: PlaylistLyrics, durationSec?: number): Tim
   return lrcLines.length >= 2 ? lrcLines : []
 }
 
-type RoundText = { lyric: string; guessLyric: string; answer: string }
-
-function parseSyncedStanzas(synced: string): string[][] {
-  const stanzas: string[][] = []
-  let current: string[] = []
-  let lastTime = -Infinity
-  for (const rawLine of synced.split(/\r?\n/)) {
-    const match = /^\[(\d{1,3}):(\d{1,2}(?:[.:]\d{1,3})?)\]\s*(.*)$/.exec(rawLine.trim())
-    if (!match) continue
-    const time = Number(match[1]) * 60 + Number(match[2]!.replace(':', '.'))
-    const text = match[3]!.trim()
-    if (!isUsableLyricLine(text)) continue
-    if (current.length > 0 && time - lastTime > 12) {
-      stanzas.push(current)
-      current = []
-    }
-    current.push(text)
-    lastTime = time
-  }
-  if (current.length > 0) stanzas.push(current)
-  return stanzas
-}
-
-function parsePlainStanzas(plain: string): string[][] {
-  const stanzas: string[][] = []
-  let current: string[] = []
-  for (const rawLine of plain.split(/\r?\n/)) {
-    const text = rawLine.trim()
-    if (!text || /^\[.*\]$/.test(text)) {
-      if (current.length > 0) {
-        stanzas.push(current)
-        current = []
-      }
-      continue
-    }
-    if (!isUsableLyricLine(text)) continue
-    current.push(text)
-  }
-  if (current.length > 0) stanzas.push(current)
-  return stanzas
-}
-
-function roundFromStanzas(
-  stanzas: string[][],
-  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
-): RoundText | null {
-  if (stanzas.length === 0) return null
-  const counts = new Map<string, number>()
-  const keyed = stanzas.map((lines) => {
-    const key = lines.map((line) => normalizeForMatch(line)).join(' | ')
-    counts.set(key, (counts.get(key) ?? 0) + 1)
-    return { lines, key }
-  })
-  const ordered = [...keyed].sort((a, b) => {
-    const diff = (counts.get(b.key) ?? 0) - (counts.get(a.key) ?? 0)
-    if (diff !== 0) return diff
-    const aHasRange = a.lines.length >= 2 && a.lines.length <= 8 ? 1 : 0
-    const bHasRange = b.lines.length >= 2 && b.lines.length <= 8 ? 1 : 0
-    return bHasRange - aHasRange
-  })
-  for (const { lines } of ordered) {
-    for (let index = 0; index + 1 < lines.length; index++) {
-      const heard = lines[index]!
-      const next = lines[index + 1]!
-      if (heard.length > 180) continue
-      const blanked = blankLine(next, settings)
-      if (!blanked) continue
-      return { lyric: heard, guessLyric: blanked.guessLyric, answer: blanked.answer }
-    }
-  }
-  return null
-}
-
-/** Sceglie due versi consecutivi (ritornello se possibile) e prepara la strofa da indovinare. */
-export function pickPlaylistRound(
-  lyrics: PlaylistLyrics,
-  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
-): RoundText | null {
-  if (lyrics.syncedLyrics?.trim()) {
-    const round = roundFromStanzas(parseSyncedStanzas(lyrics.syncedLyrics), settings)
-    if (round) return round
-  }
-  if (lyrics.plainLyrics?.trim()) {
-    return roundFromStanzas(parsePlainStanzas(lyrics.plainLyrics), settings)
-  }
-  return null
-}
-
 /**
- * Costruisce un brano da playlist: audio dall'anteprima Apple, copertina e
- * testo da LRCLIB. Il video YouTube resta solo come riferimento.
+ * Costruisce un brano da playlist: audio dal video YouTube a partire dal secondo
+ * del verso scelto, testo e tempi da LRCLIB. Nessun riconoscimento vocale:
+ * il player parte esattamente dal tempo del testo, quindi le parole seguono
+ * la canzone anche se il video è una versione diversa da quella del catalogo.
  */
 export function buildPlaylistSong(params: {
-  track: PlaylistTrack
-  apple: AppleTrackMatch
-  lyrics: PlaylistLyrics
-  playlistId: string
-  playlistName: string
-  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
-}): DailySong | null {
-  const { track, apple, lyrics, playlistId, playlistName, settings } = params
-  if (!/^[A-Za-z0-9_-]{11}$/.test(track.id)) return null
-  if (!apple.previewUrl || !/^https?:\/\//i.test(apple.previewUrl)) return null
-  const title = track.title.trim().slice(0, 120)
-  const artist = track.artist.trim().slice(0, 120)
-  if (!title || !artist) return null
-  const round = pickPlaylistRound(lyrics, settings)
-  if (!round) return null
-  const artwork = apple.artwork ?? track.cover
-  const song: DailySong = {
-    id: `pl-${playlistId}-${track.id}`.slice(0, 80),
-    themeId: `playlist:${playlistId}`,
-    title,
-    artist,
-    youtubeId: track.id,
-    start: 0,
-    lyric: round.lyric.slice(0, 480),
-    guessLyric: round.guessLyric.slice(0, 240),
-    answer: round.answer.slice(0, 30),
-    accepted: [],
-    enabled: true,
-    previewUrl: apple.previewUrl,
-    previewStart: 0,
-    themeName: playlistName.slice(0, 50),
-  }
-  if (artwork && /^https?:\/\//i.test(artwork)) song.artwork = artwork
-  return song
-}
-
-export function buildPlaylistTimedSong(params: {
   video: PlaylistVideo
   lyrics: PlaylistLyrics
   playlistId: string
@@ -681,6 +574,7 @@ export function buildPlaylistTimedSong(params: {
   const artist = video.artist.trim().slice(0, 120)
   if (!title || !artist) return null
   const lines = timedLinesFor(lyrics, video.durationSec)
+  if (lines.length < 2) return null
   const round = pickTimedRound(lines, listenSeconds, settings, lyrics.plainLyrics)
   if (!round) return null
   const artwork = video.thumbnail ?? `https://i.ytimg.com/vi/${video.id}/hqdefault.jpg`
@@ -693,440 +587,13 @@ export function buildPlaylistTimedSong(params: {
     start: round.start,
     lyric: round.lyric.slice(0, 480),
     lyricTimings: round.timings,
-    guessLyric: round.guessLyric,
-    answer: round.answer,
+    guessLyric: round.guessLyric.slice(0, 240),
+    answer: round.answer.slice(0, 30),
     accepted: [],
     enabled: true,
     previewStart: 0,
     themeName: playlistName.slice(0, 50),
   }
   if (/^https?:\/\//i.test(artwork)) song.artwork = artwork
-  return song
-}
-
-// ---------- Sincronia parola per parola sull'anteprima (stesso metodo del catalogo) ----------
-
-/** Parola riconosciuta da Whisper, con i tempi in secondi dall'inizio dell'anteprima. */
-export type WhisperWord = {
-  text: string
-  start: number
-  end: number
-}
-
-/** Riga di testo con tempi parola per parola e indice nella lista delle righe. */
-export type AlignedTimedLine = TimedLine & {
-  lineIndex: number
-  matched: number
-  total: number
-}
-
-export type PreviewRound = {
-  lyric: string
-  guessLyric: string
-  answer: string
-  previewStart: number
-  timings: number[]
-}
-
-/**
- * Insiemi di righe utilizzabili del testo LRCLIB: prima il testo semplice, poi
- * (se diverso) quello con i tempi. Servono perché a volte il testo semplice
- * non corrisponde all'incisione dell'anteprima, mentre quello con i tempi sì.
- */
-export function lyricLineSets(lyrics?: PlaylistLyrics | null): string[][] {
-  if (!lyrics) return []
-  const clean = (value: string) =>
-    value
-      .replace(/^(?:\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\])+\s*/, '')
-      .replace(/^\[[^\]]*\]\s*/, '')
-      .replace(/\s+/g, ' ')
-      .trim()
-  const toLines = (value?: string | null) =>
-    (value ?? '').split(/\r?\n/).map(clean).filter((line) => isUsableLyricLine(line))
-  const plain = toLines(lyrics.plainLyrics)
-  const synced = toLines(lyrics.syncedLyrics)
-  const sets: string[][] = []
-  if (plain.length > 0) sets.push(plain)
-  if (synced.length > 0 && synced.join('\n') !== plain.join('\n')) sets.push(synced)
-  return sets
-}
-
-/** Righe utilizzabili del testo LRCLIB, in ordine. Preferisce il testo semplice. */
-export function lyricTextLines(lyrics?: PlaylistLyrics | null): string[] {
-  return lyricLineSets(lyrics)[0] ?? []
-}
-
-/** Estrae le parole con i tempi dall'output di Whisper (return_timestamps: 'word'). */
-export function whisperWordsFromOutput(output: unknown): WhisperWord[] {
-  const chunks = Array.isArray((output as { chunks?: unknown } | null)?.chunks)
-    ? (output as { chunks: unknown[] }).chunks
-    : []
-  const words: WhisperWord[] = []
-  for (const raw of chunks) {
-    if (!raw || typeof raw !== 'object') continue
-    const chunk = raw as { text?: unknown; timestamp?: unknown }
-    const text = typeof chunk.text === 'string' ? chunk.text : ''
-    const stamp = Array.isArray(chunk.timestamp) ? chunk.timestamp : []
-    const start = Number(stamp[0])
-    const rawEnd = Number(stamp[1])
-    if (!text.trim() || !Number.isFinite(start) || start < 0) continue
-    const tokens = tokenizeWords(text)
-    if (tokens.length === 0) continue
-    const end = Number.isFinite(rawEnd) && rawEnd > start ? rawEnd : start + 0.15 * tokens.length
-    tokens.forEach((token, index) => {
-      const from = start + ((end - start) * index) / tokens.length
-      const to = start + ((end - start) * (index + 1)) / tokens.length
-      words.push({
-        text: token,
-        start: Math.round(from * 100) / 100,
-        end: Math.round(Math.max(to, from + 0.02) * 100) / 100,
-      })
-    })
-  }
-  words.sort((a, b) => a.start - b.start)
-  // Whisper a volte ripete all'infinito l'ultima parola con lo stesso tempo:
-  // si tengono solo le ripetizioni ravvicinate plausibili.
-  const cleaned: WhisperWord[] = []
-  for (const word of words) {
-    const previous = cleaned[cleaned.length - 1]
-    if (
-      previous &&
-      previous.text.toLowerCase() === word.text.toLowerCase() &&
-      word.start - previous.start < 0.2
-    ) {
-      continue
-    }
-    cleaned.push(word)
-  }
-  return cleaned
-}
-
-function comparisonKey(value: string): string {
-  return stripAccents(value)
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, '')
-}
-
-function levenshtein(a: string, b: string): number {
-  const n = a.length
-  const m = b.length
-  if (n === 0) return m
-  if (m === 0) return n
-  let prev = Array.from({ length: m + 1 }, (_, index) => index)
-  let cur = new Array<number>(m + 1)
-  for (let i = 1; i <= n; i++) {
-    cur[0] = i
-    const ca = a.charCodeAt(i - 1)
-    for (let j = 1; j <= m; j++) {
-      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1
-      cur[j] = Math.min(prev[j]! + 1, cur[j - 1]! + 1, prev[j - 1]! + cost)
-    }
-    const swap = prev
-    prev = cur
-    cur = swap
-  }
-  return prev[m]!
-}
-
-function wordScore(a: string, b: string): number {
-  if (!a || !b) return -2
-  if (a === b) return 3
-  if (a.length < 3 || b.length < 3) return -2
-  const similarity = 1 - levenshtein(a, b) / Math.max(a.length, b.length)
-  if (similarity >= 0.65) return 2
-  if (similarity >= 0.5) return 1
-  return -2
-}
-
-/**
- * Allinea le parole riconosciute da Whisper alle righe del testo (LRCLIB) e
- * restituisce le righe cantate nell'anteprima con i tempi parola per parola.
- * Le parole mancanti vengono interpolate; le righe poco riconosciute si scartano.
- */
-export function alignWhisperWords(words: WhisperWord[], lines: string[]): AlignedTimedLine[] {
-  const lineTokens = lines.map((line) => tokenizeWords(line).map(comparisonKey))
-  const lyricTokens: { key: string; line: number; pos: number }[] = []
-  lineTokens.forEach((tokens, line) =>
-    tokens.forEach((key, pos) => lyricTokens.push({ key, line, pos })),
-  )
-  const wordTokens: (WhisperWord & { key: string })[] = []
-  for (const word of words) {
-    const key = comparisonKey(word.text)
-    if (key) wordTokens.push({ ...word, key })
-  }
-  const m = lyricTokens.length
-  const n = wordTokens.length
-  if (m === 0 || n === 0 || m > 2500) return []
-  const width = m + 1
-  const score = new Int32Array((n + 1) * width)
-  const direction = new Uint8Array((n + 1) * width)
-  let best = 0
-  let bestI = 0
-  let bestJ = 0
-  for (let i = 1; i <= n; i++) {
-    const word = wordTokens[i - 1]!
-    for (let j = 1; j <= m; j++) {
-      const token = lyricTokens[j - 1]!
-      const diagonal = score[(i - 1) * width + (j - 1)]! + wordScore(word.key, token.key)
-      const up = score[(i - 1) * width + j]! - 2
-      const left = score[i * width + (j - 1)]! - 2
-      let value = 0
-      let dir = 0
-      if (diagonal > value) {
-        value = diagonal
-        dir = 1
-      }
-      if (up > value) {
-        value = up
-        dir = 2
-      }
-      if (left > value) {
-        value = left
-        dir = 3
-      }
-      score[i * width + j] = value
-      direction[i * width + j] = dir
-      if (value > best) {
-        best = value
-        bestI = i
-        bestJ = j
-      }
-    }
-  }
-  const matches = new Map<number, Map<number, WhisperWord>>()
-  let i = bestI
-  let j = bestJ
-  while (i > 0 && j > 0) {
-    const dir = direction[i * width + j]!
-    if (dir === 0) break
-    if (dir === 1) {
-      const word = wordTokens[i - 1]!
-      const token = lyricTokens[j - 1]!
-      if (wordScore(word.key, token.key) > 0) {
-        const byLine = matches.get(token.line) ?? new Map<number, WhisperWord>()
-        if (!byLine.has(token.pos)) byLine.set(token.pos, { text: word.text, start: word.start, end: word.end })
-        matches.set(token.line, byLine)
-      }
-      i--
-      j--
-    } else if (dir === 2) {
-      i--
-    } else {
-      j--
-    }
-  }
-  const out: AlignedTimedLine[] = []
-  for (let line = 0; line < lines.length; line++) {
-    const lineMatch = matches.get(line)
-    const tokens = lineTokens[line]!
-    if (!lineMatch || lineMatch.size === 0 || tokens.length === 0) continue
-    const text = lines[line]!.replace(/\s+/g, ' ').trim()
-    if (!isUsableLyricLine(text)) continue
-    if (lineMatch.size < 2 && tokens.length >= 4) continue
-    if (lineMatch.size / tokens.length < 0.4) continue
-    const positions = [...lineMatch.keys()].sort((a, b) => a - b)
-    const times = new Array<number>(tokens.length).fill(0)
-    for (const pos of positions) times[pos] = lineMatch.get(pos)!.start
-    const first = positions[0]!
-    const last = positions[positions.length - 1]!
-    for (let pos = first - 1; pos >= 0; pos--) times[pos] = Math.max(0, times[pos + 1]! - 0.28)
-    for (let pos = last + 1; pos < tokens.length; pos++) times[pos] = times[pos - 1]! + 0.3
-    for (let index = 0; index + 1 < positions.length; index++) {
-      const a = positions[index]!
-      const b = positions[index + 1]!
-      if (b - a <= 1) continue
-      const from = times[a]!
-      const to = times[b]!
-      for (let pos = a + 1; pos < b; pos++) times[pos] = from + ((to - from) * (pos - a)) / (b - a)
-    }
-    for (let pos = 1; pos < times.length; pos++) {
-      if (times[pos]! < times[pos - 1]! + 0.05) times[pos] = times[pos - 1]! + 0.05
-    }
-    for (let pos = 0; pos < times.length; pos++) times[pos] = Math.round(times[pos]! * 100) / 100
-    const lastWord = lineMatch.get(last)!
-    out.push({
-      lineIndex: line,
-      text,
-      start: times[0]!,
-      end: Math.max(lastWord.end, times[times.length - 1]! + 0.3),
-      wordTimes: times,
-      matched: lineMatch.size,
-      total: tokens.length,
-    })
-  }
-  return out
-}
-
-/** Righe ricavate direttamente dalle parole di Whisper (usate se manca LRCLIB). */
-export function groupWhisperLines(words: WhisperWord[]): { lines: string[]; aligned: AlignedTimedLine[] } {
-  const groups: WhisperWord[][] = []
-  let current: WhisperWord[] = []
-  for (const word of words) {
-    const previous = current[current.length - 1]
-    if (previous && (word.start - previous.end > 0.55 || current.length >= 8)) {
-      groups.push(current)
-      current = []
-    }
-    current.push(word)
-  }
-  if (current.length > 0) groups.push(current)
-  const lines: string[] = []
-  const aligned: AlignedTimedLine[] = []
-  for (const group of groups) {
-    const raw = group.map((word) => word.text).join(' ')
-    const text = raw.charAt(0).toUpperCase() + raw.slice(1)
-    if (!isUsableLyricLine(text) || text.length > 160) continue
-    const wordTimes = group.map((word) => Math.round(word.start * 100) / 100)
-    for (let index = 1; index < wordTimes.length; index++) {
-      if (wordTimes[index]! < wordTimes[index - 1]! + 0.05) {
-        wordTimes[index] = Math.round((wordTimes[index - 1]! + 0.05) * 100) / 100
-      }
-    }
-    aligned.push({
-      lineIndex: lines.length,
-      text,
-      start: wordTimes[0]!,
-      end: Math.round(group[group.length - 1]!.end * 100) / 100,
-      wordTimes,
-      matched: group.length,
-      total: group.length,
-    })
-    lines.push(text)
-  }
-  return { lines, aligned }
-}
-
-/**
- * Sceglie le righe cantate nell'anteprima che stanno nei secondi di ascolto e
- * prepara la riga successiva (non ancora sentita) da indovinare.
- */
-export function pickPreviewRound(
-  aligned: AlignedTimedLine[],
-  lines: string[],
-  listenSeconds: number,
-  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>,
-): PreviewRound | null {
-  if (aligned.length === 0 || listenSeconds <= 0) return null
-  const keys = lines.map((line) => normalizeForMatch(line))
-  let best: { round: PreviewRound; score: number } | null = null
-  for (let startIndex = 0; startIndex < aligned.length; startIndex++) {
-    const first = aligned[startIndex]!
-    const previewStart = Math.max(0, Math.round((first.start - 0.25) * 100) / 100)
-    const windowEnd = previewStart + listenSeconds - 0.3
-    const firstWord = first.wordTimes?.[0] ?? first.start
-    if (firstWord > windowEnd) continue
-    const firstLast = first.wordTimes?.[first.wordTimes.length - 1] ?? first.end
-    if (firstLast > windowEnd) continue
-    const block: AlignedTimedLine[] = [first]
-    // Prova il blocco così com'è e poi aggiunge le righe successive che
-    // cadono dentro l'ascolto: ogni pezzo è un round valido con la sua riga da indovinare.
-    const build = (): { round: PreviewRound; score: number } | null => {
-      const lastLine = block[block.length - 1]!
-      const guessText = lines[lastLine.lineIndex + 1]
-      if (!guessText) return null
-      const blanked = blankLine(guessText, settings)
-      if (!blanked) return null
-      const lyric = block.map((line) => line.text).join('\n')
-      if (lyric.length > 480) return null
-      const timings: number[] = []
-      for (const line of block) {
-        for (const time of line.wordTimes ?? []) {
-          timings.push(Math.max(0, Math.round((time - previewStart) * 100) / 100))
-        }
-      }
-      if (timings.length === 0 || timings.length !== tokenizeWords(lyric).length) return null
-      for (let index = 1; index < timings.length; index++) {
-        if (timings[index]! < timings[index - 1]! + 0.04) {
-          timings[index] = Math.round((timings[index - 1]! + 0.04) * 100) / 100
-        }
-      }
-      if (timings[0]! > 1.5) return null
-      const guessKey = keys[lastLine.lineIndex + 1]
-      const repeated = guessKey ? keys.filter((key) => key === guessKey).length > 1 : false
-      let matchSum = 0
-      for (const line of block) matchSum += line.total > 0 ? line.matched / line.total : 0
-      return {
-        score: (repeated ? 100 : 0) + block.length * 30 + Math.round((matchSum / block.length) * 20),
-        round: {
-          lyric,
-          guessLyric: blanked.guessLyric.slice(0, 240),
-          answer: blanked.answer.slice(0, 30),
-          previewStart,
-          timings,
-        },
-      }
-    }
-    const keep = (candidate: { round: PreviewRound; score: number } | null) => {
-      if (candidate && (!best || candidate.score > best.score)) best = candidate
-    }
-    keep(build())
-    for (let next = startIndex + 1; next < aligned.length; next++) {
-      const line = aligned[next]!
-      const previous = block[block.length - 1]!
-      if (line.lineIndex !== previous.lineIndex + 1) break
-      const lineFirst = line.wordTimes?.[0] ?? line.start
-      if (lineFirst > windowEnd) break
-      const lineLast = line.wordTimes?.[line.wordTimes.length - 1] ?? line.end
-      // La riga inizierebbe dentro l'ascolto ma non finirebbe: si tiene il blocco attuale.
-      if (lineLast > windowEnd) break
-      if (block.length >= 4) break
-      block.push(line)
-      keep(build())
-    }
-  }
-  return best ? (best as { round: PreviewRound; score: number }).round : null
-}
-
-/**
- * Costruisce un brano da playlist con la sincronia parola per parola ricavata
- * da Whisper sull'anteprima Apple e dal testo LRCLIB (stesso metodo del catalogo).
- */
-export function buildPlaylistSyncedSong(params: {
-  track: PlaylistTrack
-  apple: AppleTrackMatch
-  words: WhisperWord[]
-  lyrics?: PlaylistLyrics | null
-  playlistId: string
-  playlistName: string
-  settings: Pick<GameSettings, 'answerMinChars' | 'answerMaxChars'>
-  listenSeconds: number
-}): DailySong | null {
-  const { track, apple, words, lyrics, playlistId, playlistName, settings, listenSeconds } = params
-  if (!/^[A-Za-z0-9_-]{11}$/.test(track.id)) return null
-  if (!apple.previewUrl || !/^https?:\/\//i.test(apple.previewUrl)) return null
-  const title = track.title.trim().slice(0, 120)
-  const artist = track.artist.trim().slice(0, 120)
-  if (!title || !artist) return null
-  let round: PreviewRound | null = null
-  const lineSets = lyricLineSets(lyrics)
-  for (const lines of lineSets) {
-    round = pickPreviewRound(alignWhisperWords(words, lines), lines, listenSeconds, settings)
-    if (round) break
-  }
-  // Senza un testo LRCLIB utilizzabile si ripiega sulle parole sentite da Whisper.
-  if (!round && lineSets.length === 0 && words.length > 0) {
-    const grouped = groupWhisperLines(words)
-    round = pickPreviewRound(grouped.aligned, grouped.lines, listenSeconds, settings)
-  }
-  if (!round) return null
-  const artwork = apple.artwork ?? track.cover
-  const song: DailySong = {
-    id: `pl-${playlistId}-${track.id}`.slice(0, 80),
-    themeId: `playlist:${playlistId}`,
-    title,
-    artist,
-    youtubeId: track.id,
-    start: 0,
-    lyric: round.lyric.slice(0, 480),
-    lyricTimings: round.timings,
-    guessLyric: round.guessLyric.slice(0, 240),
-    answer: round.answer.slice(0, 30),
-    accepted: [],
-    enabled: true,
-    previewUrl: apple.previewUrl,
-    previewStart: round.previewStart,
-    themeName: playlistName.slice(0, 50),
-  }
-  if (artwork && /^https?:\/\//i.test(artwork)) song.artwork = artwork
   return song
 }

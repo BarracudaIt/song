@@ -30,22 +30,16 @@ import {
 } from '../src/shared/github'
 import type { GitHubConnection, SiteConfig, Song } from '../src/shared/types'
 import {
-  alignWhisperWords,
   buildPlaylistSong,
-  buildPlaylistSyncedSong,
-  lyricTextLines,
   normalizeForMatch,
   parseSyncedLyrics,
   parseVideoTitle,
   parseWordSync,
   parseYouTubeDuration,
-  pickPreviewRound,
   pickTimedRound,
   primaryArtist,
   tokenizeWords,
-  whisperWordsFromOutput,
 } from '../src/shared/playlist'
-import type { WhisperWord } from '../src/shared/playlist'
 
 const connection: GitHubConnection = {
   owner: 'mario-rossi',
@@ -677,31 +671,68 @@ describe('playlist', () => {
     expect(lines[1]!.wordTimes![2]!).toBeCloseTo(13 + 4 / 3, 5)
   })
 
-  test('costruisce il brano da playlist con anteprima Apple e testo LRCLIB', () => {
+  test('costruisce il brano da playlist dal video YouTube e dal testo con i tempi', () => {
     const base = {
-      track: { id: 'dQw4w9WgXcQ', title: 'Estate', artist: 'Artista' },
-      apple: { previewUrl: 'https://audio-ssl.itunes.apple.com/estate.m4a', artwork: 'https://is1-ssl.mzstatic.com/estate.jpg' },
+      video: { id: 'dQw4w9WgXcQ', title: 'Estate', artist: 'Artista', durationSec: 120 },
       lyrics: { syncedLyrics, plainLyrics },
       playlistId: 'pl1',
       playlistName: 'Playlist test',
       settings: { answerMinChars: 3, answerMaxChars: 10 },
+      listenSeconds: 10,
     }
     const song = buildPlaylistSong(base)
     expect(song).not.toBeNull()
     expect(song!.themeId).toBe('playlist:pl1')
     expect(song!.themeName).toBe('Playlist test')
     expect(song!.youtubeId).toBe('dQw4w9WgXcQ')
-    expect(song!.previewUrl).toBe(base.apple.previewUrl)
+    expect(song!.previewUrl).toBeUndefined()
     expect(song!.previewStart).toBe(0)
-    expect(song!.start).toBe(0)
-    expect(song!.artwork).toBe(base.apple.artwork)
-    expect(song!.lyricTimings).toBeUndefined()
+    expect(song!.start).toBe(24.75)
+    expect(song!.artwork).toBe('https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg')
+    expect(song!.lyricTimings).toBeDefined()
+    expect(song!.lyricTimings!.length).toBe(tokenizeWords(song!.lyric).length)
+    expect(song!.lyricTimings![0]!).toBeCloseTo(0.25, 5)
     expect(song!.lyric).toBe('E camminiamo insieme verso il mare')
     expect(song!.guessLyric).toBe('E il vento ___ forte sulla pelle')
     expect(song!.answer).toBe('soffia')
-    expect(buildPlaylistSong({ ...base, track: { ...base.track, id: 'corto' } })).toBeNull()
-    expect(buildPlaylistSong({ ...base, apple: { previewUrl: '' } })).toBeNull()
+    expect(buildPlaylistSong({ ...base, video: { ...base.video, id: 'corto' } })).toBeNull()
     expect(buildPlaylistSong({ ...base, lyrics: {} })).toBeNull()
+    // Senza testo con i tempi il brano non è giocabile.
+    expect(buildPlaylistSong({ ...base, lyrics: { plainLyrics } })).toBeNull()
+    // Il lyricsfile con tempi parola per parola ha la precedenza sull'LRC.
+    const lyricsfile = [
+      "version: '1.0'",
+      'lines:',
+      '- text: E camminiamo insieme verso il mare',
+      '  start_ms: 25000',
+      '  end_ms: 27800',
+      '  words:',
+      "  - text: 'E '",
+      '    start_ms: 25000',
+      "  - text: 'camminiamo '",
+      '    start_ms: 25400',
+      "  - text: 'insieme '",
+      '    start_ms: 26000',
+      "  - text: 'verso '",
+      '    start_ms: 26600',
+      "  - text: 'il '",
+      '    start_ms: 26800',
+      '  - text: mare',
+      '    start_ms: 27100',
+      '- text: E il vento soffia forte sulla pelle',
+      '  start_ms: 36000',
+      '  end_ms: 39000',
+    ].join('\n')
+    const withWords = buildPlaylistSong({
+      ...base,
+      lyrics: { syncedLyrics, plainLyrics, lyricsfile, hasWordSync: true },
+    })
+    expect(withWords).not.toBeNull()
+    expect(withWords!.start).toBe(24.75)
+    expect(withWords!.lyric).toBe('E camminiamo insieme verso il mare')
+    expect(withWords!.lyricTimings!.slice(0, 6)).toEqual([0.25, 0.65, 1.25, 1.85, 2.05, 2.35])
+    expect(withWords!.guessLyric).toBe('E il vento ___ forte sulla pelle')
+    expect(withWords!.answer).toBe('soffia')
   })
 
   test('la chiave YouTube nella configurazione viene ripulita e validata', () => {
@@ -736,135 +767,72 @@ describe('playlist', () => {
     })
   })
 
-  test('legge le parole e i tempi dall’output di Whisper', () => {
-    const words = whisperWordsFromOutput({
-      chunks: [
-        { text: ' Never', timestamp: [1.5, 2] },
-        { text: ' gonna', timestamp: [2, 2.4] },
-        { text: " don't", timestamp: [2.4, 3.1] },
-        { text: ' .', timestamp: [29.9, 29.9] },
-      ],
-    })
-    expect(words.map((word) => word.text)).toEqual(['Never', 'gonna', "don't"])
-    expect(words[0]!.start).toBe(1.5)
-    expect(words[1]!.start).toBe(2)
-    expect(words[2]!.start).toBe(2.4)
-    expect(words[2]!.end).toBeCloseTo(3.1, 5)
-    // Le ripetizioni ossessive di Whisper (stessa parola, stesso tempo) si scartano.
-    const noisy = whisperWordsFromOutput({
-      chunks: [
-        { text: ' Yeah', timestamp: [10, 10.2] },
-        { text: ' yeah', timestamp: [10.02, 10.2] },
-        { text: ' yeah', timestamp: [10.1, 10.2] },
-        { text: ' yeah', timestamp: [10.5, 10.8] },
-      ],
-    })
-    expect(noisy.map((word) => `${word.text}@${word.start}`)).toEqual(['Yeah@10', 'yeah@10.5'])
-  })
-
-  test('allinea Whisper al testo LRCLIB e sceglie la finestra di ascolto', () => {
-    const lines = [
+  test('sceglie il blocco sentito dentro i secondi di ascolto e la riga non ancora cantata', () => {
+    const plain = [
       'Never gonna let you down',
       'Never gonna run around and desert you',
       'Never gonna make you cry',
       'Never gonna say goodbye',
       'Never gonna tell a lie and hurt you',
-    ]
-    const words: WhisperWord[] = [
-      { text: 'You', start: 0.4, end: 0.7 },
-      { text: 'are', start: 0.8, end: 1 },
-      { text: 'never', start: 1.2, end: 1.5 },
-      { text: 'gonna', start: 1.6, end: 1.9 },
-      { text: 'let', start: 2, end: 2.3 },
-      { text: 'you', start: 2.4, end: 2.6 },
-      { text: 'down', start: 2.7, end: 3.1 },
-      { text: 'Never', start: 3.4, end: 3.6 },
-      { text: 'gonna', start: 3.7, end: 3.9 },
-      { text: 'run', start: 4, end: 4.3 },
-      { text: 'around', start: 4.4, end: 4.9 },
-      { text: 'and', start: 5, end: 5.2 },
-      { text: 'deserve', start: 5.5, end: 5.9 },
-      { text: 'you', start: 5.9, end: 6.2 },
-      { text: 'Never', start: 6.9, end: 7.1 },
-      { text: 'gonna', start: 7.2, end: 7.5 },
-      { text: 'make', start: 7.6, end: 7.9 },
-      { text: 'you', start: 8, end: 8.2 },
-      { text: 'cry', start: 8.3, end: 8.5 },
-    ]
-    expect(lyricTextLines({ plainLyrics: `[Verse 1]\n${lines.slice(0, 3).join('\n')}\n\n${lines.slice(3).join('\n')}` })).toEqual(lines)
-    const aligned = alignWhisperWords(words, lines)
-    expect(aligned.length).toBe(3)
-    expect(aligned[0]!.lineIndex).toBe(0)
-    expect(aligned[0]!.text).toBe('Never gonna let you down')
-    expect(aligned[0]!.wordTimes).toEqual([1.2, 1.6, 2, 2.4, 2.7])
-    expect(aligned[1]!.lineIndex).toBe(1)
-    expect(aligned[1]!.text).toBe('Never gonna run around and desert you')
-    expect(aligned[1]!.wordTimes).toEqual([3.4, 3.7, 4, 4.4, 5, 5.5, 5.9])
-    expect(aligned[2]!.text).toBe('Never gonna make you cry')
-    expect(aligned[2]!.wordTimes).toEqual([6.9, 7.2, 7.6, 8, 8.3])
-
+    ].join('\n')
+    const yaml = [
+      "version: '1.0'",
+      'lines:',
+      '- text: Never gonna let you down',
+      '  start_ms: 10000',
+      '  end_ms: 12000',
+      '  words:',
+      "  - text: 'Never '",
+      '    start_ms: 10000',
+      "  - text: 'gonna '",
+      '    start_ms: 10400',
+      "  - text: 'let '",
+      '    start_ms: 10800',
+      "  - text: 'you '",
+      '    start_ms: 11000',
+      '  - text: down',
+      '    start_ms: 11200',
+      '- text: Never gonna run around and desert you',
+      '  start_ms: 12000',
+      '  end_ms: 16000',
+      '  words:',
+      "  - text: 'Never '",
+      '    start_ms: 12000',
+      "  - text: 'gonna '",
+      '    start_ms: 12400',
+      "  - text: 'run '",
+      '    start_ms: 12800',
+      "  - text: 'around '",
+      '    start_ms: 13200',
+      "  - text: 'and '",
+      '    start_ms: 13600',
+      "  - text: 'desert '",
+      '    start_ms: 14000',
+      '  - text: you',
+      '    start_ms: 14400',
+      '- text: Never gonna make you cry',
+      '  start_ms: 16000',
+      '  end_ms: 18500',
+      '- text: Never gonna say goodbye',
+      '  start_ms: 21000',
+      '  end_ms: 23500',
+    ].join('\n')
+    const lines = parseWordSync(yaml, 60)
+    expect(lines.length).toBe(4)
     const settings = { answerMinChars: 3, answerMaxChars: 10 }
-    const round = pickPreviewRound(aligned, lines, 10, settings)
+    const round = pickTimedRound(lines, 10, settings, plain)
     expect(round).not.toBeNull()
-    expect(round!.previewStart).toBe(0.95)
-    expect(round!.lyric).toBe(lines.slice(0, 3).join('\n'))
+    expect(round!.start).toBe(9.75)
+    expect(round!.lyric).toBe(
+      'Never gonna let you down\nNever gonna run around and desert you\nNever gonna make you cry',
+    )
     expect(round!.guessLyric).toBe('Never gonna say ___')
     expect(round!.answer).toBe('goodbye')
     expect(round!.timings.length).toBe(tokenizeWords(round!.lyric).length)
-    expect(round!.timings[0]).toBe(0.25)
-    expect(round!.timings[12]).toBe(5.95)
-
-    const base = {
-      track: { id: 'dQw4w9WgXcQ', title: 'Never Gonna Give You Up', artist: 'Rick Astley', durationMs: 213000 },
-      apple: { previewUrl: 'https://audio-ssl.itunes.apple.com/never.m4a', artwork: 'https://is1-ssl.mzstatic.com/never.jpg' },
-      words,
-      lyrics: { plainLyrics: lines.join('\n') },
-      playlistId: 'pl1',
-      playlistName: 'Playlist test',
-      settings,
-      listenSeconds: 10,
-    }
-    const song = buildPlaylistSyncedSong(base)
-    expect(song).not.toBeNull()
-    expect(song!.themeId).toBe('playlist:pl1')
-    expect(song!.youtubeId).toBe('dQw4w9WgXcQ')
-    expect(song!.previewUrl).toBe(base.apple.previewUrl)
-    expect(song!.previewStart).toBe(0.95)
-    expect(song!.start).toBe(0)
-    expect(song!.lyric).toBe(lines.slice(0, 3).join('\n'))
-    expect(song!.lyricTimings!.length).toBe(tokenizeWords(song!.lyric).length)
-    expect(song!.guessLyric).toBe('Never gonna say ___')
-    expect(song!.answer).toBe('goodbye')
-    // Senza LRCLIB usa le righe ricavate da Whisper.
-    const whisperOnly = buildPlaylistSyncedSong({ ...base, lyrics: null })
-    expect(whisperOnly).not.toBeNull()
-    expect(whisperOnly!.lyric).toBe(
-      'You are never gonna let you down Never\nGonna run around and deserve you',
-    )
-    expect(whisperOnly!.lyricTimings!.length).toBe(tokenizeWords(whisperOnly!.lyric).length)
-    expect(whisperOnly!.lyricTimings![0]).toBe(0.25)
-    expect(whisperOnly!.guessLyric).toBe('Never gonna make you ___')
-    expect(whisperOnly!.answer).toBe('cry')
-    // Con un ascolto più corto il round parte dalla riga successiva.
-    const shorter = buildPlaylistSyncedSong({ ...base, lyrics: null, listenSeconds: 3 })
-    expect(shorter).not.toBeNull()
-    expect(shorter!.lyric).toBe('Gonna run around and deserve you')
-    expect(shorter!.guessLyric).toBe('Never gonna make you ___')
-    expect(shorter!.answer).toBe('cry')
-    // Se il testo semplice non corrisponde all'anteprima, si usa quello con i tempi.
-    const syncedLyrics = [
-      '[00:01.20] Never gonna let you down',
-      '[00:03.40] Never gonna run around and desert you',
-      '[00:06.90] Never gonna make you cry',
-      '[00:09.10] Never gonna say goodbye',
-    ].join('\n')
-    const otherPlain = 'Another song entirely\nDifferent words here\nNothing matches at all\nNot this recording'
-    const fallback = buildPlaylistSyncedSong({
-      ...base,
-      lyrics: { plainLyrics: otherPlain, syncedLyrics },
-    })
-    expect(fallback).not.toBeNull()
-    expect(fallback!.lyric).toBe(lines.slice(0, 3).join('\n'))
-    expect(fallback!.answer).toBe('goodbye')
+    expect(round!.timings[0]!).toBeCloseTo(0.25, 5)
+    expect(round!.timings[1]!).toBeCloseTo(0.65, 5)
+    expect(round!.timings[5]!).toBeCloseTo(2.25, 5)
+    // La riga da indovinare parte a 21s, dopo i 10s di ascolto: non si sente.
+    expect(round!.timings[round!.timings.length - 1]!).toBeLessThan(10)
   })
 })

@@ -28,12 +28,11 @@ export function PlaylistSection({
   const [searchError, setSearchError] = useState<string | null>(null)
   const [loading, setLoading] = useState<{
     playlist: string
-    stage: 'tracks' | 'search' | 'model' | 'sync'
+    stage: 'tracks' | 'search' | 'sync'
     found: number
     total: number
     processed: number
     synced: number
-    modelProgress?: number
   } | null>(null)
   const [playError, setPlayError] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
@@ -108,13 +107,12 @@ export function PlaylistSection({
             total: progress.total || current?.total || 0,
             processed: progress.processed,
             synced: progress.synced,
-            modelProgress: progress.modelProgress,
           })),
       })
       if (controller.signal.aborted) return
       if (songs.length === 0) {
         setPlayError(
-          `Nessuna canzone giocabile trovata in «${playlist.name}». Servono anteprime audio su iTunes e testi su LRCLIB. Prova con un'altra playlist.`,
+          `Nessuna canzone giocabile trovata in «${playlist.name}». Servono video riproducibili e testi sincronizzati su LRCLIB. Prova con un'altra playlist.`,
         )
         return
       }
@@ -137,8 +135,8 @@ export function PlaylistSection({
           </h2>
         </div>
         <p>
-          Cerca una playlist pubblica su YouTube e scegli un risultato: il gioco usa tutte le
-          canzoni disponibili della playlist, con la copertina, l&apos;anteprima audio e il testo.
+          Cerca una playlist pubblica su YouTube e scegli un risultato: il gioco usa le canzoni
+          della playlist con testo sincronizzato, con il video e le parole che seguono la voce.
         </p>
       </div>
 
@@ -234,13 +232,11 @@ export function PlaylistSection({
             {loading && (
               <p className="playlist-progress" role="status">
                 <span className="spinner" />{' '}
-                {loading.stage === 'model'
-                  ? `Scarico il modello vocale per sincronizzare il testo (una volta sola, circa 220 MB): ${Math.round((loading.modelProgress ?? 0) * 100)}%...`
-                  : loading.stage === 'sync'
-                    ? `Sincronizzo il testo: ${loading.processed} di ${loading.total} brani, ${loading.synced} con parole sincronizzate...`
-                    : loading.stage === 'search' && loading.total > 0
-                      ? `Cerco audio e testi: ${loading.processed} di ${loading.total} brani, ${loading.found} trovati...`
-                      : `Leggo i brani di «${loading.playlist}»...`}
+                {loading.stage === 'sync'
+                  ? `Preparo i round: ${loading.processed} di ${loading.total} brani, ${loading.synced} con testo sincronizzato...`
+                  : loading.stage === 'search' && loading.total > 0
+                    ? `Cerco testo e sincronia: ${loading.processed} di ${loading.total} brani, ${loading.found} pronti...`
+                    : `Leggo i brani di «${loading.playlist}»...`}
               </p>
             )}
             <p className="playlist-hint">
