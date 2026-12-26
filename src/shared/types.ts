@@ -14,6 +14,8 @@ export type Song = {
   youtubeId: string
   /** Secondo del video YouTube di riferimento in cui parte l'ascolto. */
   start: number
+  /** Durata del video YouTube in secondi (brani da playlist). */
+  durationSec?: number
   /** Testo continuo sentito nei secondi di ascolto: finisce con l'ultima parola sentita. */
   lyric: string
   /** Secondi dall'inizio della riproduzione per ogni parola di lyric (evidenziazione sincronizzata). */

@@ -50,8 +50,10 @@ type YTPlayer = {
   playVideo: () => void
   pauseVideo: () => void
   seekTo: (seconds: number, allowSeekAhead: boolean) => void
+  cueVideoById: (options: { videoId: string; startSeconds?: number }) => void
   getCurrentTime: () => number
   getDuration: () => number
+  getAdState?: () => number
   setVolume: (volume: number) => void
   mute: () => void
   unMute: () => void
@@ -68,6 +70,7 @@ type YTNamespace = {
         onReady?: () => void
         onStateChange?: (event: { data: number }) => void
         onError?: (event: { data: number }) => void
+        onAutoplayBlocked?: () => void
       }
     },
   ) => YTPlayer
@@ -89,7 +92,10 @@ function loadYouTubeApi(): Promise<YTNamespace> {
           // ignore
         }
         if (scope.YT?.Player) resolve(scope.YT)
-        else reject(new Error('YouTube non è disponibile in questo momento.'))
+        else {
+          ytApiPromise = null
+          reject(new Error('YouTube non è disponibile in questo momento.'))
+        }
       }
       const script = document.createElement('script')
       script.src = 'https://www.youtube.com/iframe_api'
@@ -300,6 +306,10 @@ function RoundPlayer({
   const [retryKey, setRetryKey] = useState(0)
   const ytHostRef = useRef<HTMLDivElement>(null)
   const ytPlayerRef = useRef<YTPlayer | null>(null)
+  const ytStateRef = useRef<number>(-1)
+  const ytPlayedRef = useRef(false)
+  const ytAlignedRef = useRef(false)
+  const ytPauseTimerRef = useRef(0)
 
   const [listenRemaining, setListenRemaining] = useState(listenMs)
   const listenRemainingRef = useRef(listenMs)
@@ -454,6 +464,33 @@ function RoundPlayer({
     return audioRef.current?.currentTime ?? previewStartRef.current
   }
 
+  function ytIsAd(): boolean {
+    const player = ytPlayerRef.current
+    if (!player) return false
+    try {
+      if (typeof player.getAdState === 'function') {
+        const adState = player.getAdState()
+        if (adState === 1 || adState === 2 || adState === 3) return true
+      }
+    } catch {
+      // ignore
+    }
+    return false
+  }
+
+  /** Vero quando il player YouTube riproduce la canzone e non una pubblicità. */
+  function ytOnContent(): boolean {
+    const player = ytPlayerRef.current
+    if (!player || ytIsAd()) return false
+    if (!song.durationSec) return true
+    try {
+      const duration = player.getDuration()
+      return duration > 0 && Math.abs(duration - song.durationSec) <= 6
+    } catch {
+      return true
+    }
+  }
+
   // ---------- Player YouTube (brani da playlist: audio completo, testo sincronizzato) ----------
 
   useEffect(() => {
@@ -470,6 +507,9 @@ function RoundPlayer({
         const YT = await loadYouTubeApi()
         if (cancelled) return
         host.innerHTML = ''
+        ytStateRef.current = -1
+        ytPlayedRef.current = false
+        ytAlignedRef.current = false
         const mount = document.createElement('div')
         host.appendChild(mount)
         player = new YT.Player(mount, {
@@ -492,7 +532,12 @@ function RoundPlayer({
               try {
                 player.setVolume(nextVolume)
                 if (nextVolume === 0) player.mute()
-                player.seekTo(previewStartRef.current, true)
+                // Mette il video in coda al secondo del verso, senza avviarlo:
+                // la riproduzione parte solo quando l'utente tocca "Avvia ascolto".
+                player.cueVideoById({
+                  videoId: song.youtubeId,
+                  startSeconds: previewStartRef.current,
+                })
               } catch {
                 // ignore
               }
@@ -502,24 +547,58 @@ function RoundPlayer({
             onStateChange: (event) => {
               if (cancelled) return
               const state = event.data
+              ytStateRef.current = state
+              window.clearTimeout(ytPauseTimerRef.current)
               if (state === 1) {
+                if (phaseRef.current !== 'listening') {
+                  // Fuori dall'ascolto il video non deve mai andare: si ferma subito.
+                  try {
+                    player?.pauseVideo()
+                  } catch {
+                    // ignore
+                  }
+                  ytPlayingRef.current = false
+                  setYtPlaying(false)
+                  return
+                }
                 ytPlayingRef.current = true
                 setYtPlaying(true)
               } else if (state === 2) {
                 ytPlayingRef.current = false
                 setYtPlaying(false)
                 if (phaseRef.current === 'listening' && !userPausedRef.current) {
-                  userPausedRef.current = true
-                  setUserPaused(true)
+                  // Pausa non chiesta da noi: si controlla tra poco che non sia
+                  // un passaggio momentaneo (pubblicità o buffering).
+                  ytPauseTimerRef.current = window.setTimeout(() => {
+                    if (cancelled || phaseRef.current !== 'listening') return
+                    if (ytStateRef.current === 2 && !userPausedRef.current) {
+                      userPausedRef.current = true
+                      setUserPaused(true)
+                    }
+                  }, 700)
                 }
               } else if (state === 0) {
                 ytPlayingRef.current = false
                 setYtPlaying(false)
                 if (phaseRef.current === 'listening') finishListening()
-              } else if (state === 5 || state === -1) {
+              } else {
                 ytPlayingRef.current = false
                 setYtPlaying(false)
               }
+            },
+            onAutoplayBlocked: () => {
+              if (cancelled) return
+              // Il browser ha fermato la riproduzione automatica: si torna a
+              // "Pronto?" così un nuovo clic avvia il video.
+              if (phaseRef.current !== 'listening') return
+              phaseRef.current = 'ready'
+              setPhase('ready')
+              listenRemainingRef.current = listenMsRef.current
+              setListenRemaining(listenMsRef.current)
+              userPausedRef.current = false
+              setUserPaused(false)
+              ytPlayingRef.current = false
+              setYtPlaying(false)
             },
             onError: () => {
               if (cancelled) return
@@ -536,12 +615,15 @@ function RoundPlayer({
     })()
     return () => {
       cancelled = true
+      window.clearTimeout(ytPauseTimerRef.current)
       try {
         player?.destroy()
       } catch {
         // ignore
       }
       if (ytPlayerRef.current === player) ytPlayerRef.current = null
+      ytPlayedRef.current = false
+      ytAlignedRef.current = false
       ytPlayingRef.current = false
       setYtPlaying(false)
       host.innerHTML = ''
@@ -558,8 +640,12 @@ function RoundPlayer({
         return
       }
       try {
-        player.seekTo(previewStartRef.current, true)
+        // La prima volta il video è già in coda al secondo del verso (cueVideoById)
+        // e playVideo parte da lì; con "Riascolta" si torna a quel secondo.
+        if (ytPlayedRef.current) player.seekTo(previewStartRef.current, true)
         player.playVideo()
+        ytPlayedRef.current = true
+        ytAlignedRef.current = false
       } catch {
         failAudio()
       }
@@ -661,13 +747,30 @@ function RoundPlayer({
 
   useEffect(() => {
     if (phase !== 'listening' || userPaused || playerError) return
-    const delay = engineRef.current === 'yt' ? 15000 : 8000
-    const timer = window.setTimeout(() => {
+    const engineNow = engineRef.current
+    // Audio Apple: deve avanzare entro 8 secondi. YouTube: possono esserci la
+    // pubblicità o il buffering; si controlla che il player stia caricando o
+    // riproducendo, e solo dopo 90 secondi senza avanzamento si segnala l'errore.
+    const firstCheck = window.setTimeout(() => {
       if (phaseRef.current !== 'listening' || userPausedRef.current) return
-      const progressed = currentPlaybackTime() - previewStartRef.current > 0.35
-      if (!progressed) failAudio()
-    }, delay)
-    return () => window.clearTimeout(timer)
+      if (engineNow === 'yt') {
+        const state = ytStateRef.current
+        if (state !== 1 && state !== 3) failAudio()
+      } else if (!(currentPlaybackTime() - previewStartRef.current > 0.35)) {
+        failAudio()
+      }
+    }, engineNow === 'yt' ? 25000 : 8000)
+    const stuckCheck =
+      engineNow === 'yt'
+        ? window.setTimeout(() => {
+            if (phaseRef.current !== 'listening' || userPausedRef.current) return
+            if (!(currentPlaybackTime() - previewStartRef.current > 0.35)) failAudio()
+          }, 90000)
+        : 0
+    return () => {
+      window.clearTimeout(firstCheck)
+      if (stuckCheck) window.clearTimeout(stuckCheck)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [engine, failAudio, phase, playerError, retryKey, userPaused])
 
@@ -678,13 +781,33 @@ function RoundPlayer({
         const playing =
           engineRef.current === 'yt' ? ytPlayingRef.current : audioPlayingRef.current
         if (playing && !userPausedRef.current) {
-          const elapsedMs = Math.max(0, (currentPlaybackTime() - previewStartRef.current) * 1000)
-          const next = Math.max(0, listenMsRef.current - elapsedMs)
-          listenRemainingRef.current = next
-          setListenRemaining(next)
-          if (next <= 0) {
-            finishListening()
-            return
+          // Su YouTube si conta solo la canzone: durante una pubblicità il tempo
+          // resta fermo e riparte quando comincia il video.
+          const onContent = engineRef.current !== 'yt' || ytOnContent()
+          if (onContent) {
+            if (engineRef.current === 'yt' && !ytAlignedRef.current) {
+              try {
+                const now = ytPlayerRef.current?.getCurrentTime() ?? 0
+                if (now >= previewStartRef.current - 1.5) {
+                  ytAlignedRef.current = true
+                } else if (now > 0.2 || ytStateRef.current === 1) {
+                  // Il video è partito da un punto sbagliato (per esempio dopo
+                  // una pubblicità): lo si riporta al secondo del verso.
+                  ytAlignedRef.current = true
+                  ytPlayerRef.current?.seekTo(previewStartRef.current, true)
+                }
+              } catch {
+                // ignore
+              }
+            }
+            const elapsedMs = Math.max(0, (currentPlaybackTime() - previewStartRef.current) * 1000)
+            const next = Math.max(0, listenMsRef.current - elapsedMs)
+            listenRemainingRef.current = next
+            setListenRemaining(next)
+            if (next <= 0) {
+              finishListening()
+              return
+            }
           }
         }
       } else if (phaseRef.current === 'guessing') {
@@ -768,6 +891,10 @@ function RoundPlayer({
     setUserPaused(false)
     ytPlayingRef.current = false
     setYtPlaying(false)
+    ytStateRef.current = -1
+    ytPlayedRef.current = false
+    ytAlignedRef.current = false
+    window.clearTimeout(ytPauseTimerRef.current)
     try {
       ytPlayerRef.current?.pauseVideo()
     } catch {

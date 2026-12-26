@@ -584,6 +584,7 @@ export function buildPlaylistSong(params: {
     title,
     artist,
     youtubeId: video.id,
+    durationSec: Math.round(video.durationSec),
     start: round.start,
     lyric: round.lyric.slice(0, 480),
     lyricTimings: round.timings,
