@@ -7,6 +7,7 @@ import {
   type PlaylistSummary,
 } from '../playlist'
 import { IconMusic, IconPlay } from '../ui'
+import { loadYouTubeApi } from './Game'
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message
@@ -91,6 +92,8 @@ export function PlaylistSection({
       processed: 0,
       synced: 0,
     })
+    // Precarica l'API del player YouTube mentre il gioco prepara i testi.
+    void loadYouTubeApi().catch(() => {})
     try {
       const songs = await loadPlaylistSongs({
         key: apiKey,

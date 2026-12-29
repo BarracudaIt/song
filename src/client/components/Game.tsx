@@ -80,7 +80,7 @@ type YTNamespace = {
 let ytApiPromise: Promise<YTNamespace> | null = null
 
 /** Carica una sola volta l'API del player YouTube. */
-function loadYouTubeApi(): Promise<YTNamespace> {
+export function loadYouTubeApi(): Promise<YTNamespace> {
   const scope = window as unknown as { YT?: YTNamespace; onYouTubeIframeAPIReady?: () => void }
   if (scope.YT?.Player) return Promise.resolve(scope.YT)
   if (!ytApiPromise) {
@@ -120,6 +120,112 @@ const RING_RADIUS = 24
 const RING_LENGTH = 2 * Math.PI * RING_RADIUS
 const COVER_BARS = 20
 
+type PreloadVideo = { videoId: string; start: number }
+type PreloadedPlayer = { player: YTPlayer; holder: HTMLDivElement }
+
+/**
+ * Prepara in player nascosti i video delle prossime canzoni della playlist:
+ * così il player visibile li carica più in fretta.
+ */
+function YtPreloader({ songs, active }: { songs: (Song | DailySong)[]; active: boolean }) {
+  const playersRef = useRef(new Map<string, PreloadedPlayer>())
+  const targets = useMemo<PreloadVideo[]>(() => {
+    const list: PreloadVideo[] = []
+    for (const song of songs) {
+      if (song.previewUrl || !song.youtubeId) continue
+      if (!song.themeId?.startsWith('playlist:')) continue
+      if (list.some((item) => item.videoId === song.youtubeId)) continue
+      list.push({ videoId: song.youtubeId, start: Math.max(0, song.start ?? 0) })
+    }
+    return list
+  }, [songs])
+
+  useEffect(() => {
+    let cancelled = false
+    const players = playersRef.current
+    const wanted = new Set(targets.map((target) => target.videoId))
+    for (const [videoId, entry] of players) {
+      if (wanted.has(videoId)) continue
+      try {
+        entry.player.destroy()
+      } catch {
+        // ignore
+      }
+      entry.holder.remove()
+      players.delete(videoId)
+    }
+    if (!active) return
+    const pending = targets.filter((target) => !players.has(target.videoId))
+    if (pending.length === 0) return
+    void loadYouTubeApi()
+      .then((YT) => {
+        if (cancelled) return
+        for (const target of pending) {
+          if (players.has(target.videoId)) continue
+          const holder = document.createElement('div')
+          holder.className = 'yt-preload'
+          holder.setAttribute('aria-hidden', 'true')
+          const mount = document.createElement('div')
+          holder.appendChild(mount)
+          document.body.appendChild(holder)
+          try {
+            const player = new YT.Player(mount, {
+              videoId: target.videoId,
+              playerVars: {
+                controls: 0,
+                disablekb: 1,
+                fs: 0,
+                modestbranding: 1,
+                rel: 0,
+                playsinline: 1,
+                iv_load_policy: 3,
+                cc_load_policy: 0,
+                autohide: 1,
+                start: Math.max(0, Math.floor(target.start)),
+              },
+              events: {
+                onReady: () => {
+                  try {
+                    player.mute()
+                    player.cueVideoById({ videoId: target.videoId, startSeconds: target.start })
+                  } catch {
+                    // ignore
+                  }
+                },
+              },
+            })
+            players.set(target.videoId, { player, holder })
+          } catch {
+            holder.remove()
+          }
+        }
+      })
+      .catch(() => {
+        // Senza API YouTube si riprova al prossimo round.
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [active, targets])
+
+  useEffect(() => {
+    const players = playersRef.current
+    return () => {
+      for (const entry of players.values()) {
+        try {
+          entry.player.destroy()
+        } catch {
+          // ignore
+        }
+        entry.holder.remove()
+      }
+      players.clear()
+    }
+  }, [])
+
+  return null
+}
+
 export function GameScreen({
   config,
   session,
@@ -140,6 +246,7 @@ export function GameScreen({
   const [score, setScore] = useState(0)
   const [streak, setStreak] = useState(0)
   const [bestStreak, setBestStreak] = useState(0)
+  const [roundPhase, setRoundPhase] = useState<Phase>('ready')
   const resultsRef = useRef<RoundResult[]>([])
   const scoreRef = useRef(0)
   const streakRef = useRef(0)
@@ -148,6 +255,13 @@ export function GameScreen({
   const total = session.songs.length
   const current = session.songs[roundIndex]!
   const themeName = getRoundThemeName(current, config)
+  // Canzone corrente e prossime due: i video si preparano durante il pensiero.
+  const preloadSongs = useMemo(
+    () => session.songs.slice(roundIndex, roundIndex + 3),
+    [roundIndex, session.songs],
+  )
+  const preloadActive =
+    roundPhase === 'guessing' || roundPhase === 'choosing' || roundPhase === 'result'
 
   const handleResolved = useCallback((result: RoundResult) => {
     resultsRef.current = [...resultsRef.current, result]
@@ -169,6 +283,7 @@ export function GameScreen({
       onFinish(resultsRef.current)
       return
     }
+    setRoundPhase('ready')
     setRoundIndex((index) => index + 1)
   }, [onFinish, roundIndex, total])
 
@@ -183,7 +298,10 @@ export function GameScreen({
       remainingMs: 0,
     })
     if (roundIndex + 1 >= total) onFinish(resultsRef.current)
-    else setRoundIndex((index) => index + 1)
+    else {
+      setRoundPhase('ready')
+      setRoundIndex((index) => index + 1)
+    }
   }, [current, handleResolved, onFinish, roundIndex, total])
 
   return (
@@ -250,8 +368,10 @@ export function GameScreen({
         onResolved={handleResolved}
         onNext={handleNext}
         onSkip={handleSkip}
+        onPhaseChange={setRoundPhase}
         isLastRound={roundIndex + 1 >= total}
       />
+      <YtPreloader songs={preloadSongs} active={preloadActive} />
     </main>
   )
 }
@@ -266,6 +386,7 @@ function RoundPlayer({
   onResolved,
   onNext,
   onSkip,
+  onPhaseChange,
   isLastRound,
 }: {
   song: Song | DailySong
@@ -277,6 +398,7 @@ function RoundPlayer({
   onResolved: (result: RoundResult) => void
   onNext: () => void
   onSkip: () => void
+  onPhaseChange: (phase: Phase) => void
   isLastRound: boolean
 }) {
   const settings = config.settings
@@ -310,6 +432,8 @@ function RoundPlayer({
   const ytStateRef = useRef<number>(-1)
   const ytSeekTriesRef = useRef(0)
   const ytLastSeekAtRef = useRef(0)
+  const ytStartCheckRef = useRef(false)
+  const ytOffContentRef = useRef(false)
 
   const [listenRemaining, setListenRemaining] = useState(listenMs)
   const listenRemainingRef = useRef(listenMs)
@@ -331,6 +455,10 @@ function RoundPlayer({
   previewStartRef.current = previewStartAt
   const lastAudibleVolumeRef = useRef(volume > 0 ? volume : settings.defaultVolume || 70)
   if (volume > 0) lastAudibleVolumeRef.current = volume
+
+  useEffect(() => {
+    onPhaseChange(phase)
+  }, [onPhaseChange, phase])
 
   const changeEngine = useCallback((next: Engine) => {
     engineRef.current = next
@@ -618,6 +746,8 @@ function RoundPlayer({
       if (ytPlayerRef.current === player) ytPlayerRef.current = null
       ytSeekTriesRef.current = 0
       ytLastSeekAtRef.current = 0
+      ytStartCheckRef.current = false
+      ytOffContentRef.current = false
       ytPlayingRef.current = false
       setYtPlaying(false)
       host.innerHTML = ''
@@ -634,14 +764,24 @@ function RoundPlayer({
         return
       }
       try {
-        // Si parte sempre dal secondo del verso. Il video è già in coda
-        // (cueVideoById), ma dopo una pubblicità o un caricamento lento
-        // YouTube può ripartire da zero: seekTo lo riporta al verso. Qui siamo
-        // dentro il clic dell'utente, quindi il video non parte da solo.
-        player.seekTo(previewStartRef.current, true)
+        // Si parte sempre dal secondo del verso. Se il video è già in coda
+        // proprio lì (cueVideoById) si avvia senza seek: un seek troppo presto
+        // può annullare il punto di partenza del cue. Qui siamo dentro il clic
+        // dell'utente, quindi il video non parte da solo.
+        const start = previewStartRef.current
+        let now = Number.NaN
+        try {
+          now = player.getCurrentTime()
+        } catch {
+          // ignore
+        }
+        const nearStart = Number.isFinite(now) && Math.abs(now - start) <= 0.75
+        if (!nearStart) player.seekTo(start, true)
         player.playVideo()
         ytSeekTriesRef.current = 0
-        ytLastSeekAtRef.current = performance.now()
+        ytLastSeekAtRef.current = nearStart ? 0 : performance.now()
+        ytStartCheckRef.current = true
+        ytOffContentRef.current = false
         ytHideExtras(player)
       } catch {
         failAudio()
@@ -781,31 +921,47 @@ function RoundPlayer({
     if (phase !== 'listening' && phase !== 'guessing') return
     const interval = window.setInterval(() => {
       if (phaseRef.current === 'listening') {
+        // Su YouTube si conta solo la canzone: durante una pubblicità il tempo
+        // resta fermo e riparte quando comincia il video.
+        const onContent = engineRef.current !== 'yt' || ytOnContent()
+        if (engineRef.current === 'yt' && !onContent) ytOffContentRef.current = true
         const playing =
           engineRef.current === 'yt' ? ytPlayingRef.current : audioPlayingRef.current
         if (playing && !userPausedRef.current) {
-          // Su YouTube si conta solo la canzone: durante una pubblicità il tempo
-          // resta fermo e riparte quando comincia il video.
-          const onContent = engineRef.current !== 'yt' || ytOnContent()
-          if (onContent && engineRef.current === 'yt' && ytStateRef.current === 1) {
-            // Guardia di avvio: se la canzone sta andando prima del verso
-            // (per esempio ripartita da zero dopo una pubblicità), la si
-            // riporta al secondo del verso, al massimo tre volte.
+          if (engineRef.current === 'yt' && onContent && ytStateRef.current === 1) {
+            // Controllo di avvio: il video deve partire dal secondo del verso.
+            // Se è già più avanti (per esempio dopo una pubblicità) si torna
+            // indietro; se sta andando prima del verso si salta al verso.
+            const start = previewStartRef.current
             const now = currentPlaybackTime()
-            if (
-              now > 0.4 &&
-              now < previewStartRef.current - 2.5 &&
-              ytSeekTriesRef.current < 3 &&
-              performance.now() - ytLastSeekAtRef.current > 3000
-            ) {
+            if (ytOffContentRef.current) {
+              // È appena finita una pubblicità: si ricontrolla l'avvio.
+              ytOffContentRef.current = false
+              ytStartCheckRef.current = true
+              ytSeekTriesRef.current = 0
+              ytLastSeekAtRef.current = 0
+            }
+            const canSeek =
+              ytSeekTriesRef.current < 8 &&
+              performance.now() - ytLastSeekAtRef.current > 900
+            const seekToStart = () => {
               ytSeekTriesRef.current += 1
               ytLastSeekAtRef.current = performance.now()
               try {
-                ytPlayerRef.current?.seekTo(previewStartRef.current, true)
+                ytPlayerRef.current?.seekTo(start, true)
               } catch {
                 // ignore
               }
             }
+            if (ytStartCheckRef.current) {
+              if (now > start + 1.25) {
+                if (canSeek) seekToStart()
+              } else if (now >= start - 0.6) {
+                ytStartCheckRef.current = false
+                ytSeekTriesRef.current = 0
+              }
+            }
+            if (now > 0.25 && now < start - 0.6 && canSeek) seekToStart()
           }
           if (onContent) {
             const elapsedMs = Math.max(0, (currentPlaybackTime() - previewStartRef.current) * 1000)
@@ -910,6 +1066,8 @@ function RoundPlayer({
     ytStateRef.current = -1
     ytSeekTriesRef.current = 0
     ytLastSeekAtRef.current = 0
+    ytStartCheckRef.current = false
+    ytOffContentRef.current = false
     try {
       ytPlayerRef.current?.pauseVideo()
     } catch {
@@ -1123,6 +1281,12 @@ function RoundPlayer({
             />
           )}
           <div className="stage-vignette" aria-hidden="true" />
+          {usesYouTube && (phase === 'guessing' || phase === 'choosing' || phase === 'result') && (
+            <div className="yt-heard" aria-label="Testo ascoltato prima">
+              <span className="yt-heard-label">Prima</span>
+              <p className="yt-heard-text">{song.lyric}</p>
+            </div>
+          )}
 
           {overlayMode === 'ready' && (
             <div className="stage-overlay overlay-poster">
