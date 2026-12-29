@@ -5555,6 +5555,17 @@ kbd {
 }
 
 /* ---------- Player YouTube per la categoria Playlist ---------- */
+/* Il video sta in un livello fisso dietro al palco trasparente: così l'iframe
+   resta lo stesso tra un round e l'altro e il brano successivo è già pronto. */
+.stage-viewport--yt {
+  z-index: 2;
+  background: transparent;
+}
+
+.stage-viewport--yt .yt-stage {
+  background: transparent;
+}
+
 .yt-stage {
   position: absolute;
   inset: 0;
@@ -5642,23 +5653,42 @@ kbd {
   overflow-wrap: anywhere;
 }
 
-/* Player YouTube nascosti: preparano i video delle canzoni successive. */
-.yt-preload {
+/* Player YouTube della partita: un solo livello che segue il palco. I video
+   restano negli stessi iframe; quello attivo è visibile, gli altri aspettano
+   nascosti ma già caricati. */
+.yt-pool-layer {
   position: fixed;
-  left: -10000px;
+  left: 0;
   top: 0;
-  width: 320px;
-  height: 180px;
+  z-index: 1;
   overflow: hidden;
+  background: #000;
+  opacity: 0;
+  pointer-events: none;
+  will-change: transform;
+}
+
+.yt-pool-item {
+  position: absolute;
+  inset: 0;
   opacity: 0;
   pointer-events: none;
 }
 
-.yt-preload iframe {
-  width: 100%;
-  height: 100%;
+.yt-pool-item.is-active {
+  opacity: 1;
+}
+
+.yt-pool-item iframe {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 132%;
+  height: 132%;
   border: 0;
   display: block;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
 }
 
 .hud-dots--count {
