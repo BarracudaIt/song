@@ -465,7 +465,7 @@ function GeneralTab({ draft, onEdit }: { draft: SiteConfig; onEdit: EditDraft })
     }
   }
 
-  function setText(key: 'siteName' | 'tagline', value: string) {
+  function setText(key: 'siteName' | 'tagline' | 'playlistLoadingText', value: string) {
     onEdit((next) => {
       next.settings[key] = value
     })
@@ -556,6 +556,16 @@ function GeneralTab({ draft, onEdit }: { draft: SiteConfig; onEdit: EditDraft })
               onChange={(event) => setText('tagline', event.target.value)}
             />
             <small>Frase mostrata nella hero e nel footer.</small>
+          </label>
+          <label className="field">
+            <span>Testo caricamento playlist</span>
+            <input
+              type="text"
+              value={s.playlistLoadingText}
+              maxLength={120}
+              onChange={(event) => setText('playlistLoadingText', event.target.value)}
+            />
+            <small>Frase mostrata con l'animazione del caffè mentre si prepara una playlist.</small>
           </label>
         </div>
       </section>

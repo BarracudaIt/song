@@ -56,6 +56,8 @@ export type GameSettings = {
   speedBonus: number
   streakBonus: number
   defaultVolume: number
+  /** Testo mostrato nella schermata di caricamento di una playlist. */
+  playlistLoadingText: string
 }
 
 export type ColorTokens = {

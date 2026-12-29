@@ -4,6 +4,7 @@
   "settings": {
     "siteName": "Lyric Rush",
     "tagline": "10 secondi di ascolto. 10 per pensare alla strofa nascosta.",
+    "playlistLoadingText": "La tua playlist è quasi pronta, prenditi un caffè",
     "listenSeconds": 10,
     "guessSeconds": 10,
     "quickRounds": 5,

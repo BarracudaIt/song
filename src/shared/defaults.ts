@@ -137,6 +137,7 @@ export const DEFAULT_SETTINGS: GameSettings = {
   speedBonus: 50,
   streakBonus: 10,
   defaultVolume: 70,
+  playlistLoadingText: 'La tua playlist è quasi pronta, prenditi un caffè',
 }
 
 export const DEFAULT_THEMES: Theme[] = [

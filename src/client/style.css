@@ -5701,3 +5701,275 @@ kbd {
   color: var(--muted);
   letter-spacing: 0.02em;
 }
+
+/* ---------- Schermata di caricamento playlist con caffè ---------- */
+.playlist-loading {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: color-mix(in srgb, var(--bg) 80%, transparent);
+  backdrop-filter: blur(10px);
+  animation: playlistFadeIn 0.25s ease-out;
+}
+
+.playlist-loading-card {
+  width: min(460px, 100%);
+  padding: 28px 26px 24px;
+  border: 1px solid var(--border);
+  border-radius: 24px;
+  background: var(--surface);
+  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+  text-align: center;
+}
+
+.coffee-scene {
+  position: relative;
+  width: 180px;
+  height: 136px;
+  margin: 0 auto 12px;
+  transition: filter 0.3s ease;
+}
+
+.coffee-scene.is-ready {
+  filter: drop-shadow(0 0 16px color-mix(in srgb, var(--primary) 50%, transparent));
+}
+
+.coffee-saucer {
+  position: absolute;
+  left: 34px;
+  bottom: 10px;
+  width: 112px;
+  height: 20px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--surface-2) 80%, var(--border));
+  box-shadow: inset 0 -2px 0 rgba(0, 0, 0, 0.22), 0 8px 14px rgba(0, 0, 0, 0.28);
+}
+
+.coffee-cup {
+  position: absolute;
+  left: 46px;
+  bottom: 26px;
+  width: 76px;
+  height: 62px;
+  border-radius: 10px 10px 34px 34px / 10px 10px 30px 30px;
+  background: linear-gradient(135deg, var(--text) 0%, color-mix(in srgb, var(--text) 80%, var(--border)) 100%);
+  box-shadow: inset -8px -6px 14px rgba(0, 0, 0, 0.12);
+  transform-origin: 50% 100%;
+  animation: coffeeBob 3.2s ease-in-out infinite;
+}
+
+.coffee-cup::before {
+  content: '';
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  top: -7px;
+  height: 18px;
+  border-radius: 50%;
+  background: color-mix(in srgb, var(--text) 92%, var(--border));
+  box-shadow: inset 0 -3px 4px rgba(0, 0, 0, 0.12);
+}
+
+.coffee-fill {
+  position: absolute;
+  left: -1px;
+  right: -1px;
+  top: 0;
+  z-index: 1;
+  height: 13px;
+  border-radius: 50%;
+  background: radial-gradient(ellipse at 40% 35%, #c9854f 0%, #8a4f27 55%, #5c2f13 100%);
+  animation: coffeeSwirl 4s ease-in-out infinite;
+}
+
+.coffee-handle {
+  position: absolute;
+  left: 112px;
+  bottom: 50px;
+  width: 28px;
+  height: 30px;
+  border: 6px solid color-mix(in srgb, var(--text) 88%, var(--border));
+  border-left: 0;
+  border-radius: 0 18px 18px 0;
+}
+
+.coffee-steam {
+  position: absolute;
+  left: 50%;
+  bottom: 86px;
+  width: 72px;
+  height: 42px;
+  transform: translateX(-50%);
+}
+
+.coffee-steam span {
+  position: absolute;
+  bottom: 0;
+  width: 7px;
+  height: 30px;
+  border-radius: 50%;
+  background: linear-gradient(to top, color-mix(in srgb, var(--text) 55%, transparent), transparent);
+  filter: blur(2px);
+  opacity: 0;
+  animation: coffeeSteam 2.6s ease-in-out infinite;
+}
+
+.coffee-steam span:nth-child(1) {
+  left: 12px;
+}
+
+.coffee-steam span:nth-child(2) {
+  left: 32px;
+  height: 36px;
+  animation-delay: 0.6s;
+}
+
+.coffee-steam span:nth-child(3) {
+  left: 52px;
+  animation-delay: 1.2s;
+}
+
+.coffee-scene.is-ready .coffee-steam span {
+  animation-duration: 1.5s;
+}
+
+.playlist-loading-title {
+  margin: 0 0 6px;
+  font-family: var(--font-display);
+  font-size: clamp(1.2rem, 2.6vw, 1.5rem);
+  line-height: 1.25;
+  color: var(--text);
+}
+
+.playlist-loading.is-ready .playlist-loading-title {
+  color: var(--primary);
+}
+
+.playlist-loading-sub {
+  margin: 0;
+  font-size: 0.88rem;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.playlist-loading-bar {
+  position: relative;
+  height: 12px;
+  margin: 18px 0 10px;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-soft);
+}
+
+.playlist-loading-bar span {
+  position: relative;
+  display: block;
+  height: 100%;
+  overflow: hidden;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), var(--accent));
+  transition: width 0.35s ease;
+}
+
+.playlist-loading-bar span::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(100deg, transparent 20%, rgba(255, 255, 255, 0.38) 50%, transparent 80%);
+  background-size: 200% 100%;
+  animation: playlistShimmer 1.4s linear infinite;
+}
+
+.playlist-loading.is-ready .playlist-loading-bar span {
+  background: var(--success);
+}
+
+.playlist-loading.is-ready .playlist-loading-bar span::after {
+  animation: none;
+  opacity: 0;
+}
+
+.playlist-loading-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.82rem;
+  color: var(--muted);
+  text-align: left;
+}
+
+.playlist-loading-meta strong {
+  color: var(--text);
+  font-size: 0.9rem;
+}
+
+@keyframes playlistFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes playlistShimmer {
+  from {
+    background-position: 200% 0;
+  }
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@keyframes coffeeBob {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-1.5deg);
+  }
+  50% {
+    transform: translateY(-2px) rotate(1.5deg);
+  }
+}
+
+@keyframes coffeeSwirl {
+  0%,
+  100% {
+    transform: scaleX(1);
+  }
+  50% {
+    transform: scaleX(0.94);
+  }
+}
+
+@keyframes coffeeSteam {
+  0% {
+    transform: translateY(6px) scaleX(1);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.75;
+  }
+  100% {
+    transform: translateY(-26px) translateX(4px) scaleX(1.4);
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .coffee-cup,
+  .coffee-fill,
+  .coffee-steam span,
+  .playlist-loading,
+  .playlist-loading-bar span::after {
+    animation: none;
+  }
+
+  .coffee-steam span {
+    opacity: 0.5;
+  }
+}

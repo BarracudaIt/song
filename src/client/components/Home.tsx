@@ -87,11 +87,14 @@ export function Home({
             <span>{settings.siteName}</span>
           </a>
           <nav className="site-nav" aria-label="Navigazione principale">
-            <a href="#temi" className="nav-link nav-link--wide">
-              Temi
-            </a>
             <a href="#daily" className="nav-link">
               Daily
+            </a>
+            <a href="#playlist" className="nav-link nav-link--wide">
+              Playlist
+            </a>
+            <a href="#temi" className="nav-link nav-link--wide">
+              Temi
             </a>
             <a href="#come-funziona" className="nav-link nav-link--wide">
               Come funziona
@@ -290,6 +293,8 @@ export function Home({
           </div>
         </section>
 
+        <PlaylistSection config={config} onPlay={onPlayPlaylist} />
+
         <section className="container section" id="temi" aria-labelledby="themes-title">
           <div className="section-head">
             <div>
@@ -404,8 +409,6 @@ export function Home({
           )}
         </section>
 
-        <PlaylistSection config={config} onPlay={onPlayPlaylist} />
-
         <section className="container section" id="come-funziona" aria-labelledby="how-title">
           <div className="section-head">
             <div>
@@ -476,9 +479,9 @@ export function Home({
             </div>
           </div>
           <div className="footer-links">
-            <a href="#temi">Temi</a>
-            <a href="#playlist">Playlist</a>
             <a href="#daily">Daily</a>
+            <a href="#playlist">Playlist</a>
+            <a href="#temi">Temi</a>
             <a href="#come-funziona">Come funziona</a>
             <button type="button" onClick={onAdmin}>
               Admin

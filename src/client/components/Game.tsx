@@ -716,6 +716,7 @@ function RoundPlayer({
   const ytOffContentRef = useRef(false)
   const resultStartAtRef = useRef(0)
   const resultPlayingRef = useRef(false)
+  const resultTimerRef = useRef(0)
 
   const [listenRemaining, setListenRemaining] = useState(listenMs)
   const listenRemainingRef = useRef(listenMs)
@@ -798,6 +799,8 @@ function RoundPlayer({
     setPhase('choosing')
     guessDeadlineRef.current = performance.now()
     setGuessRemaining(0)
+    // Passati i secondi per rispondere, la canzone va avanti subito per 5 secondi.
+    startResultPlayback()
   }, [])
 
   const submitGuess = useCallback(
@@ -827,21 +830,18 @@ function RoundPlayer({
         breakdown,
         remainingMs: 0,
       })
-      // La canzone va avanti per 5 secondi: si sente la voce e si controlla la risposta.
-      startResultPlayback()
     },
     [guessMs, onResolved, settings, song, streakBefore],
   )
 
+  // Alla chiusura del round si ferma la riproduzione dei 5 secondi.
   useEffect(() => {
-    if (phase !== 'result') return
-    const timer = window.setTimeout(stopResultPlayback, 5000)
     return () => {
-      window.clearTimeout(timer)
-      stopResultPlayback()
+      if (resultTimerRef.current) window.clearTimeout(resultTimerRef.current)
+      resultTimerRef.current = 0
+      resultPlayingRef.current = false
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [phase, retryKey])
+  }, [])
 
   // ---------- Anteprima audio (Apple Preview, sorgente principale) ----------
 
@@ -884,10 +884,20 @@ function RoundPlayer({
     return audioRef.current?.currentTime ?? previewStartRef.current
   }
 
-  /** Dopo Giusta/Sbagliata fa ripartire la canzone per 5 secondi. */
+  /** Al termine dei secondi per rispondere fa ripartire la canzone per 5 secondi. */
   function startResultPlayback() {
+    if (resultTimerRef.current) {
+      window.clearTimeout(resultTimerRef.current)
+      resultTimerRef.current = 0
+    }
     const at = resultStartAtRef.current
     if (!(at > 0)) return
+    const stopAfter = () => {
+      resultTimerRef.current = window.setTimeout(() => {
+        resultTimerRef.current = 0
+        stopResultPlayback()
+      }, 5000)
+    }
     if (engineRef.current === 'yt') {
       const player = ytPlayerRef.current
       if (!player) return
@@ -898,6 +908,7 @@ function RoundPlayer({
         resultPlayingRef.current = true
         player.playVideo()
         ytHideExtras(player)
+        stopAfter()
       } catch {
         resultPlayingRef.current = false
       }
@@ -913,6 +924,7 @@ function RoundPlayer({
       audio.currentTime = at
       resultPlayingRef.current = true
       const started = audio.play()
+      stopAfter()
       if (started && typeof started.catch === 'function') {
         started.catch(() => {
           resultPlayingRef.current = false
@@ -924,6 +936,10 @@ function RoundPlayer({
   }
 
   function stopResultPlayback() {
+    if (resultTimerRef.current) {
+      window.clearTimeout(resultTimerRef.current)
+      resultTimerRef.current = 0
+    }
     if (!resultPlayingRef.current) return
     resultPlayingRef.current = false
     try {
@@ -1021,7 +1037,9 @@ function RoundPlayer({
         if (cancelled || id !== videoId) return
         ytStateRef.current = state
         if (state === 1) {
-          const inResultPlayback = phaseRef.current === 'result' && resultPlayingRef.current
+          const inResultPlayback =
+            (phaseRef.current === 'choosing' || phaseRef.current === 'result') &&
+            resultPlayingRef.current
           if (phaseRef.current !== 'listening' && !inResultPlayback) {
             // Fuori dall'ascolto il video non deve mai andare: si ferma subito.
             try {
@@ -1418,6 +1436,8 @@ function RoundPlayer({
     ytLastSeekAtRef.current = 0
     ytStartCheckRef.current = false
     ytOffContentRef.current = false
+    if (resultTimerRef.current) window.clearTimeout(resultTimerRef.current)
+    resultTimerRef.current = 0
     resultStartAtRef.current = 0
     resultPlayingRef.current = false
     try {
@@ -1989,8 +2009,8 @@ function RoundPlayer({
               </button>
             </div>
             <p id="guess-hint" className="form-hint">
-              Hai letto il testo svelato: premi il bottone che dice se la tua risposta era
-              giusta o sbagliata.
+              Tempo scaduto: la canzone va avanti per 5 secondi. Ascolta la voce, poi premi il
+              bottone che dice se la tua risposta era giusta o sbagliata.
             </p>
           </div>
         )}
@@ -2028,7 +2048,7 @@ function RoundPlayer({
               </div>
             )}
             <p className="form-hint">
-              La canzone va avanti per 5 secondi: ascolta la voce e controlla la risposta.
+              La canzone è andata avanti per 5 secondi dopo il tempo di risposta.
             </p>
             <button
               type="button"

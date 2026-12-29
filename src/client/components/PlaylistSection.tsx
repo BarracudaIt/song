@@ -9,9 +9,66 @@ import {
 import { IconMusic, IconPlay } from '../ui'
 import { loadYouTubeApi } from './Game'
 
+type LoadingState = {
+  playlist: string
+  stage: 'tracks' | 'search' | 'sync'
+  found: number
+  total: number
+  processed: number
+  synced: number
+  ready: boolean
+}
+
 function errorMessage(error: unknown): string {
   if (error instanceof Error && error.message) return error.message
   return 'Qualcosa non ha funzionato. Riprova.'
+}
+
+/** Apre (o riusa) il contesto audio del browser dentro il clic dell'utente. */
+function openAudioContext(current: AudioContext | null): AudioContext | null {
+  try {
+    if (current && current.state !== 'closed') {
+      void current.resume().catch(() => {})
+      return current
+    }
+    const scope = window as unknown as {
+      AudioContext?: typeof AudioContext
+      webkitAudioContext?: typeof AudioContext
+    }
+    const Ctor = scope.AudioContext ?? scope.webkitAudioContext
+    if (!Ctor) return null
+    const ctx = new Ctor()
+    void ctx.resume().catch(() => {})
+    return ctx
+  } catch {
+    return null
+  }
+}
+
+/** Suono di notifica: tre note che salgono, per dire che la playlist è pronta. */
+function playReadyChime(ctx: AudioContext | null): void {
+  if (!ctx || ctx.state === 'closed') return
+  try {
+    void ctx.resume().catch(() => {})
+    const now = ctx.currentTime + 0.04
+    const notes = [659.25, 783.99, 1046.5]
+    notes.forEach((freq, index) => {
+      const osc = ctx.createOscillator()
+      const gain = ctx.createGain()
+      osc.type = 'sine'
+      osc.frequency.value = freq
+      const startAt = now + index * 0.17
+      gain.gain.setValueAtTime(0.0001, startAt)
+      gain.gain.exponentialRampToValueAtTime(0.3, startAt + 0.03)
+      gain.gain.exponentialRampToValueAtTime(0.0001, startAt + 0.6)
+      osc.connect(gain)
+      gain.connect(ctx.destination)
+      osc.start(startAt)
+      osc.stop(startAt + 0.65)
+    })
+  } catch {
+    // Se il suono non parte, la playlist è pronta lo stesso.
+  }
 }
 
 export function PlaylistSection({
@@ -27,20 +84,17 @@ export function PlaylistSection({
   const [results, setResults] = useState<PlaylistSummary[] | null>(null)
   const [searching, setSearching] = useState(false)
   const [searchError, setSearchError] = useState<string | null>(null)
-  const [loading, setLoading] = useState<{
-    playlist: string
-    stage: 'tracks' | 'search' | 'sync'
-    found: number
-    total: number
-    processed: number
-    synced: number
-  } | null>(null)
+  const [loading, setLoading] = useState<LoadingState | null>(null)
   const [playError, setPlayError] = useState<string | null>(null)
   const abortRef = useRef<AbortController | null>(null)
+  const audioCtxRef = useRef<AudioContext | null>(null)
 
   useEffect(() => {
     return () => {
       abortRef.current?.abort()
+      const ctx = audioCtxRef.current
+      audioCtxRef.current = null
+      if (ctx && ctx.state !== 'closed') void ctx.close().catch(() => {})
     }
   }, [])
 
@@ -84,6 +138,9 @@ export function PlaylistSection({
     const controller = new AbortController()
     abortRef.current = controller
     setPlayError(null)
+    // Il contesto audio nasce dentro il clic: così il suono di fine caricamento non viene bloccato.
+    audioCtxRef.current = openAudioContext(audioCtxRef.current)
+    const audioCtx = audioCtxRef.current
     setLoading({
       playlist: playlist.name,
       stage: 'tracks',
@@ -91,6 +148,7 @@ export function PlaylistSection({
       total: playlist.tracks,
       processed: 0,
       synced: 0,
+      ready: false,
     })
     // Precarica l'API del player YouTube mentre il gioco prepara i testi.
     void loadYouTubeApi().catch(() => {})
@@ -110,6 +168,7 @@ export function PlaylistSection({
             total: progress.total || current?.total || 0,
             processed: progress.processed,
             synced: progress.synced,
+            ready: false,
           })),
       })
       if (controller.signal.aborted) return
@@ -119,6 +178,22 @@ export function PlaylistSection({
         )
         return
       }
+      setLoading((current) =>
+        current
+          ? {
+              ...current,
+              stage: 'sync',
+              found: songs.length,
+              synced: songs.length,
+              processed: current.total,
+              ready: true,
+            }
+          : current,
+      )
+      playReadyChime(audioCtx)
+      // Lascia il tempo di sentire il suono e leggere "Playlist pronta!".
+      await new Promise<void>((resolve) => window.setTimeout(resolve, 1700))
+      if (controller.signal.aborted) return
       onPlay(playlist.id, playlist.name, songs)
     } catch (caught) {
       if (controller.signal.aborted) return
@@ -128,11 +203,33 @@ export function PlaylistSection({
     }
   }
 
+  const progressPct = (() => {
+    if (!loading) return 0
+    if (loading.ready) return 100
+    if (loading.stage === 'tracks') return loading.total > 0 ? 8 : 4
+    const total = Math.max(1, loading.total)
+    const ratio = Math.max(0, Math.min(1, loading.processed / total))
+    if (loading.stage === 'search') return Math.round(10 + ratio * 75)
+    return Math.round(85 + ratio * 15)
+  })()
+
+  const stageText = loading
+    ? loading.ready
+      ? `«${loading.playlist}» è pronta: si parte con il primo brano.`
+      : loading.stage === 'tracks'
+        ? loading.total > 0
+          ? `Leggo i brani di «${loading.playlist}»: ${loading.total} trovati...`
+          : `Leggo i brani di «${loading.playlist}»...`
+        : loading.stage === 'search'
+          ? `Cerco testo e sincronia: ${loading.processed} di ${loading.total} brani, ${loading.found} pronti...`
+          : `Preparo i round: ${loading.processed} di ${loading.total} brani, ${loading.synced} con testo sincronizzato...`
+    : ''
+
   return (
     <section className="container section playlist-section" id="playlist" aria-labelledby="playlist-title">
       <div className="section-head">
         <div>
-          <span className="eyebrow">Nuova categoria</span>
+          <span className="eyebrow">Categoria</span>
           <h2 id="playlist-title">
             Gioca da una <em>playlist</em>
           </h2>
@@ -232,22 +329,56 @@ export function PlaylistSection({
                 {playError}
               </p>
             )}
-            {loading && (
-              <p className="playlist-progress" role="status">
-                <span className="spinner" />{' '}
-                {loading.stage === 'sync'
-                  ? `Preparo i round: ${loading.processed} di ${loading.total} brani, ${loading.synced} con testo sincronizzato...`
-                  : loading.stage === 'search' && loading.total > 0
-                    ? `Cerco testo e sincronia: ${loading.processed} di ${loading.total} brani, ${loading.found} pronti...`
-                    : `Leggo i brani di «${loading.playlist}»...`}
-              </p>
-            )}
             <p className="playlist-hint">
               La chiave API YouTube è configurata nel pannello Admin (Generali → Chiave YouTube).
             </p>
           </div>
         )}
       </div>
+
+      {loading && (
+        <div
+          className={`playlist-loading${loading.ready ? ' is-ready' : ''}`}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Caricamento playlist"
+        >
+          <div className="playlist-loading-card">
+            <div className={`coffee-scene${loading.ready ? ' is-ready' : ''}`} aria-hidden="true">
+              <div className="coffee-steam">
+                <span />
+                <span />
+                <span />
+              </div>
+              <span className="coffee-handle" />
+              <div className="coffee-cup">
+                <span className="coffee-fill" />
+              </div>
+              <span className="coffee-saucer" />
+            </div>
+            <h3 className="playlist-loading-title">
+              {loading.ready ? 'Playlist pronta!' : config.settings.playlistLoadingText}
+            </h3>
+            <p className="playlist-loading-sub" role="status" aria-live="polite">
+              {stageText}
+            </p>
+            <div
+              className="playlist-loading-bar"
+              role="progressbar"
+              aria-label="Caricamento playlist"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={progressPct}
+            >
+              <span style={{ width: `${progressPct}%` }} />
+            </div>
+            <div className="playlist-loading-meta">
+              <span>{loading.ready ? 'Pronta' : 'Preparazione in corso'}</span>
+              <strong>{progressPct}%</strong>
+            </div>
+          </div>
+        </div>
+      )}
     </section>
   )
 }

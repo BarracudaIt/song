@@ -334,6 +334,7 @@ export function coerceSettings(raw: unknown): GameSettings {
     speedBonus: coerceNumber(raw.speedBonus, base.speedBonus, 0, 1000),
     streakBonus: coerceNumber(raw.streakBonus, base.streakBonus, 0, 100),
     defaultVolume: coerceNumber(raw.defaultVolume, base.defaultVolume, 0, 100),
+    playlistLoadingText: coerceText(raw.playlistLoadingText, base.playlistLoadingText, 120),
   }
 }
 
@@ -524,6 +525,7 @@ export function validateConfig(config: SiteConfig): string[] {
   if (s.speedBonus < 0 || s.speedBonus > 1000) errors.push('Il bonus velocità deve essere tra 0 e 1000.')
   if (s.streakBonus < 0 || s.streakBonus > 100) errors.push('Il bonus serie deve essere tra 0 e 100.')
   if (s.defaultVolume < 0 || s.defaultVolume > 100) errors.push('Il volume predefinito deve essere tra 0 e 100.')
+  if (!s.playlistLoadingText.trim()) errors.push('Il testo del caricamento playlist è obbligatorio.')
   const ytKey = config.youtubeApiKey?.trim() ?? ''
   if (ytKey) {
     if (ytKey.startsWith('AQ.'))
